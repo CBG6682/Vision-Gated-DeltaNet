@@ -339,7 +339,7 @@ def run_suite_phase2_runtime(device: torch.device, failures: List[str], quick: b
     _record(failures, "runtime/determinism", "bitwise repeat x20 (bidir)", det_ok)
 
     # 2. CUDA Graph replay on pure-GPU boundary permutation ops (zero CPU sync)
-    cu_g = make_cu_seqlens([100, 100], device=device)
+    cu_g, _ = make_cu_seqlens([100, 100], device=device)
     hw_g = torch.tensor([[10, 10], [10, 10]], dtype=torch.int32, device=device)
     _, inv_fwd_g, perm_2b_g, inv_rev_g, _ = custom_ops.build_scan_perm(
         cu_g, hw_g, int(ScanMode.ZIGZAG_DIAG_ANTI_FWD), True
