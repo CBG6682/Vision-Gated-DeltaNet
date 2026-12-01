@@ -27,6 +27,8 @@ from vision_deltanet.scan import (
     parse_scan_mode,
 )
 from vision_deltanet.ops import (
+    REQUIRED_DELTANET_V2_COMMIT,
+    REQUIRED_DELTANET_V2_VERSION,
     VisionDeltaBlockFn,
     apply_vision_deltablock,
     core_ops,
@@ -38,6 +40,8 @@ from vision_deltanet.model import VisionDeltaBlock, VisionDeltaNetStack
 __version__ = "0.1.0"
 __all__ = [
     "__version__",
+    "REQUIRED_DELTANET_V2_VERSION",
+    "REQUIRED_DELTANET_V2_COMMIT",
     "ScanMode",
     "VisionScanCache",
     "DEFAULT_VISION_SCAN_SCHEDULE",

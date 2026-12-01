@@ -122,21 +122,21 @@ python tests/bench_vision.py --ab-phases --save-plot assets/vision_benchmark.png
 
 - **GPU:** NVIDIA Turing (`SM75`, such as Tesla T4) or compatible CUDA GPU
 - **Software:** Python `>= 3.13`, CUDA Toolkit `>= 11.8`, PyTorch `>= 2.0`, `setuptools >= 61.0`, `wheel`, `ninja`
-- **Core dependency:** `deltanet_v2` from [Varlen-Gated-DeltaNet](https://github.com/CBG6682/Varlen-Gated-DeltaNet)
+- **Pinned core dependency:** `deltanet_v2 == 2.0.0` from [Varlen-Gated-DeltaNet](https://github.com/CBG6682/Varlen-Gated-DeltaNet/tree/168fffe69220ce52b04264236791803ae7265041) (commit `168fffe`, enforced at import time)
 
-### Option 1: reuse a pre-built wheel
+### Option 1: reuse pre-built wheels (`wheels/`)
 
-When a pre-built `.whl` matching your Python/PyTorch/CUDA environment is placed in `wheels/`, [setup.py](setup.py) detects existing `vision_deltanet/_C*.so` or extracts `_C*.so` from `wheels/*.whl` automatically instead of invoking `nvcc`:
+`wheels/` bundles pre-compiled wheels for both the pinned core dependency (`deltanet_v2-2.0.0-py3-none-any.whl`) and `vision_deltanet`. When a compatible `vision_deltanet-*.whl` exists in `wheels/`, [setup.py](setup.py) extracts `vision_deltanet/_C*.so` automatically instead of invoking `nvcc`, and [benchmark/demo.ipynb](benchmark/demo.ipynb) reuses both wheels when compatible or rebuilds any missing/incompatible wheel into `wheels/`:
 
 ```bash
 git clone --recursive https://github.com/CBG6682/Vision-Gated-DeltaNet.git
 cd Vision-Gated-DeltaNet
-pip install --no-deps --no-build-isolation wheels/*.whl
+pip install --force-reinstall --no-deps --no-build-isolation wheels/*.whl
 ```
 
 ### Option 2: compile from CUDA source
 
-Install `deltanet_v2` first, ensure `third_party/cutlass` is initialized, and force source compilation (`FORCE_REBUILD=1`):
+Install the pinned `deltanet_v2==2.0.0` dependency first (either via `wheels/deltanet_v2-2.0.0-py3-none-any.whl` or pinned commit in [requirements.txt](requirements.txt)), then force source compilation (`FORCE_REBUILD=1`):
 
 ```bash
 git clone --recursive https://github.com/CBG6682/Vision-Gated-DeltaNet.git
@@ -146,7 +146,7 @@ pip install -r requirements.txt
 # Compile CUDA/CuTe extension in editable mode (cap parallel jobs for T4/Colab RAM)
 FORCE_REBUILD=1 MAX_JOBS=2 pip install --no-deps --no-build-isolation -e .
 
-# Optional: package a reusable wheel into wheels/
+# Optional: package a reusable vision_deltanet wheel into wheels/ alongside deltanet_v2
 FORCE_REBUILD=1 MAX_JOBS=2 pip wheel --no-deps --no-build-isolation -w wheels .
 ```
 
@@ -251,6 +251,7 @@ Vision-Gated-DeltaNet/
 │   ├── scan.py                      # ScanMode enum, reference CPU bijections & VisionScanCache
 │   ├── ops.py                       # Autograd VisionDeltaBlockFn, register_fake & boundary_perm/fused dispatch
 │   └── model.py                     # VisionDeltaBlock & VisionDeltaNetStack nn.Modules
+├── wheels/                          # Pre-built wheels (deltanet_v2-2.0.0 & vision_deltanet)
 ├── setup.py                         # Wheel reuse / SM75 CUDA+CuTe extension builder
 ├── pyproject.toml
 ├── requirements.txt

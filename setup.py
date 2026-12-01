@@ -6,6 +6,10 @@ from torch.utils.cpp_extension import BuildExtension, CUDAExtension
 
 THIS_DIR = os.path.dirname(os.path.abspath(__file__))
 
+# Pinned Varlen-Gated-DeltaNet (deltanet_v2) core dependency version & commit
+DELTANET_V2_VERSION = "2.0.0"
+DELTANET_V2_COMMIT = "168fffe69220ce52b04264236791803ae7265041"
+
 # Limit maximum parallel compilation jobs to avoid host RAM exhaustion
 # on resource-constrained environments (e.g. Google Colab).
 if "MAX_JOBS" not in os.environ:
@@ -227,6 +231,6 @@ setup(
     install_requires=[
         "torch>=2.0.0",
         "ninja",
-        "deltanet_v2 @ git+https://github.com/CBG6682/Varlen-Gated-DeltaNet.git",
+        f"deltanet_v2=={DELTANET_V2_VERSION}",
     ],
 )

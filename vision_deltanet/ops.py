@@ -15,28 +15,58 @@ _CORE_ERROR = None
 _VISION_LOADED = False
 _VISION_ERROR = None
 
+REQUIRED_DELTANET_V2_VERSION = "2.0.0"
+REQUIRED_DELTANET_V2_COMMIT = "168fffe69220ce52b04264236791803ae7265041"
+_REQUIRED_CORE_OPS = (
+    "deltablock_fwd",
+    "chunk_wy_fwd",
+    "chunk_wy_bwd",
+    "chunk_scan_fwd",
+    "chunk_scan_bwd",
+)
+
+
+def _check_core_version_and_ops() -> Tuple[bool, Optional[Exception]]:
+    """Verify deltanet_v2 package version matches REQUIRED_DELTANET_V2_VERSION and ops exist."""
+    try:
+        import deltanet_v2
+
+        installed_ver = getattr(deltanet_v2, "__version__", None)
+        if installed_ver != REQUIRED_DELTANET_V2_VERSION:
+            return False, RuntimeError(
+                f"Incompatible deltanet_v2 version: expected {REQUIRED_DELTANET_V2_VERSION!r} "
+                f"(Varlen-Gated-DeltaNet@{REQUIRED_DELTANET_V2_COMMIT[:7]}), got {installed_ver!r}."
+            )
+    except Exception as exc:
+        return False, exc
+
+    if not hasattr(torch.ops, "deltanet"):
+        return False, RuntimeError("torch.ops.deltanet namespace is not registered.")
+    missing = [op for op in _REQUIRED_CORE_OPS if not hasattr(torch.ops.deltanet, op)]
+    if missing:
+        return False, RuntimeError(f"Missing required torch.ops.deltanet ops: {missing}")
+    return True, None
+
 
 def _ensure_core_loaded() -> bool:
-    """Ensure Varlen-Gated-DeltaNet (deltanet_v2) torch.ops.deltanet operators are registered."""
+    """Ensure Varlen-Gated-DeltaNet (deltanet_v2) version and torch.ops.deltanet operators are ready."""
     global _CORE_LOADED, _CORE_ERROR
     if _CORE_LOADED:
-        return True
-    if hasattr(torch.ops, "deltanet") and hasattr(torch.ops.deltanet, "deltablock_fwd"):
-        _CORE_LOADED = True
-        _CORE_ERROR = None
         return True
     try:
         import deltanet_v2  # noqa: F401
         from deltanet_v2.ops import _try_load_library as _load_core
 
         _load_core()
-        if hasattr(torch.ops, "deltanet") and hasattr(torch.ops.deltanet, "deltablock_fwd"):
+        ok, err = _check_core_version_and_ops()
+        if ok:
             _CORE_LOADED = True
             _CORE_ERROR = None
             return True
+        _CORE_ERROR = err
     except Exception as exc:
         _CORE_ERROR = exc
-    return _CORE_LOADED
+    return False
 
 
 def _try_load_library() -> bool:
@@ -103,13 +133,16 @@ class _CoreOpsProxy:
     """Proxy for Varlen-Gated-DeltaNet ops under torch.ops.deltanet."""
 
     def __getattr__(self, name: str):
-        if not _CORE_LOADED:
-            _ensure_core_loaded()
+        if not _CORE_LOADED and not _ensure_core_loaded():
+            raise RuntimeError(
+                f"Varlen-Gated-DeltaNet core dependency unavailable or incompatible "
+                f"(expected deltanet_v2=={REQUIRED_DELTANET_V2_VERSION}). "
+                f"(Underlying error: {_CORE_ERROR})"
+            )
         if hasattr(torch.ops, "deltanet") and hasattr(torch.ops.deltanet, name):
             return getattr(torch.ops.deltanet, name)
         raise RuntimeError(
-            f"Core op 'torch.ops.deltanet.{name}' not found. "
-            f"Install Varlen-Gated-DeltaNet (`pip install deltanet_v2` or from git). "
+            f"Core op 'torch.ops.deltanet.{name}' not found in deltanet_v2=={REQUIRED_DELTANET_V2_VERSION}. "
             f"(Underlying error: {_CORE_ERROR})"
         )
 
