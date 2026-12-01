@@ -111,6 +111,81 @@ def _single_grid_order_2d(H: int, W: int, mode: ScanMode) -> list[int]:
     return perm
 
 
+def build_dense_scan_perm_torch(
+    H: int,
+    W: int,
+    scan_mode: Union[int, str, ScanMode],
+    device: torch.device,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Pure-tensor zero-graph-break 2D permutation builder returning `(perm, inv_perm)` in `int64`."""
+    mode = parse_scan_mode(scan_mode)
+    base_mode = int(mode) >> 1
+    is_rev = (int(mode) & 1) == 1
+    L = H * W
+
+    if L == 0:
+        empty = torch.empty(0, dtype=torch.long, device=device)
+        return empty, empty
+
+    if base_mode == 0:
+        perm = (
+            torch.arange(L - 1, -1, -1, dtype=torch.long, device=device)
+            if is_rev
+            else torch.arange(L, dtype=torch.long, device=device)
+        )
+        return perm, perm
+
+    if base_mode == 1:
+        s = torch.arange(L, dtype=torch.long, device=device)
+        i = s // W
+        c = s % W
+        j = torch.where((i & 1) == 1, (W - 1) - c, c)
+        perm = i * W + j
+        if is_rev:
+            perm = perm.flip(0)
+        inv_perm = torch.zeros_like(s).scatter(0, perm, s)
+        return perm, inv_perm
+
+    if base_mode == 2:
+        s = torch.arange(L, dtype=torch.long, device=device)
+        j = s // H
+        r = s % H
+        i = torch.where((j & 1) == 1, (H - 1) - r, r)
+        perm = i * W + j
+        if is_rev:
+            perm = perm.flip(0)
+        inv_perm = torch.zeros_like(s).scatter(0, perm, s)
+        return perm, inv_perm
+
+    if base_mode in (3, 4):
+        r_idx = torch.arange(L, dtype=torch.long, device=device)
+        i = r_idx // W
+        j = r_idx % W
+        jp = (W - 1) - j if base_mode == 3 else j
+        d = i + jp
+        M = min(H, W)
+        N = max(H, W)
+        rem = (H + W - 1) - d
+        diag_start = torch.where(
+            d < M,
+            d * (d + 1) // 2,
+            torch.where(
+                d < N,
+                (M * (M - 1) // 2) + (d - M + 1) * M,
+                L - rem * (rem + 1) // 2,
+            ),
+        )
+        i_min = (d - (W - 1)).clamp(min=0)
+        i_max = d.clamp(max=H - 1)
+        inv_perm = diag_start + torch.where((d & 1) == 1, i - i_min, i_max - i)
+        if is_rev:
+            inv_perm = (L - 1) - inv_perm
+        perm = torch.zeros_like(r_idx).scatter(0, inv_perm, r_idx)
+        return perm, inv_perm
+
+    raise ValueError(f"Unsupported scan mode: {mode}")
+
+
 def build_scan_perm_ref(
     cu_seq_lens: torch.Tensor,
     grid_hw: Optional[torch.Tensor],

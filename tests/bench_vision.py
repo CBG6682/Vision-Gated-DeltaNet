@@ -41,9 +41,9 @@ from tests.utils import (
 )
 
 
-def _compile_or_none(target: Any, label: str):
+def _compile_or_none(target: Any, label: str, fullgraph: bool = True):
     try:
-        return torch.compile(target, backend="inductor")
+        return torch.compile(target, backend="inductor", fullgraph=fullgraph)
     except Exception as exc:
         print(f"[!] torch.compile({label}) skipped: {exc}")
         return None
@@ -96,7 +96,9 @@ def run_part_a_resolution_benchmark(
         ).to(device=device, dtype=dtype).train()
         variants.append(("PyTorch Ref (Unfused)", lambda m=blk_ref: m(x_base.detach().clone().requires_grad_(True), use_kernel=False), False, 1))
 
-        ref_comp = _compile_or_none(_RefTokenMixer(blk_ref), f"Ref_{H}x{W}")
+        if hasattr(torch, "_dynamo"):
+            torch._dynamo.reset()
+        ref_comp = _compile_or_none(_RefTokenMixer(blk_ref), f"Ref_{H}x{W}", fullgraph=True)
         if ref_comp is not None and L <= 4096:
             variants.append(("PyTorch Ref (Compiled)", lambda m=ref_comp: m(x_base.detach().clone().requires_grad_(True)), False, 1))
 

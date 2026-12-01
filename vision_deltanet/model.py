@@ -10,10 +10,12 @@ from vision_deltanet.scan import (
     DEFAULT_VISION_SCAN_SCHEDULE,
     ScanMode,
     VisionScanCache,
+    build_dense_scan_perm_torch,
     build_scan_perm_ref,
     parse_scan_mode,
 )
 
+_RCP_LN2 = 1.4426950408889634
 _GUARD_MARGIN = 1.0 / 32.0
 _GUARD_QUANT_TOL_MULT = 4.0
 _FP16_EPS = 9.765625e-4
@@ -49,8 +51,6 @@ def _beta_guard_project_ref(k: torch.Tensor, b: torch.Tensor, g: torch.Tensor) -
     r2 = (n * nu - a * a).clamp(min=0.0)
     r2_crit = ((c2 - 1.0) * (1.0 - (1.0 - a).square() / c2.clamp(min=1e-30))).clamp(min=0.0)
     viol = (n > 1e-20) & (r2 > r2_crit)
-    if not torch.any(viol):
-        return b
 
     mu = a / n.clamp(min=1e-30)
     eta = torch.sqrt(((1.0 - _GUARD_MARGIN) * r2_crit) / r2.clamp(min=1e-30)).clamp(0.0, 1.0)
@@ -376,6 +376,227 @@ class VisionDeltaBlock(nn.Module):
             y = y_mix
         return y, final_states
 
+    def _run_chunkwise_batch_ref(self, proj_scan: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Vectorized zero-graph-break chunkwise GDN-2 reference on batched `(B_eff, L, proj_dim)`."""
+        B_eff, L, _ = proj_scan.shape
+        device, dtype = proj_scan.device, proj_scan.dtype
+        C = self.chunk_size
+        H, G, Hq = self.num_kv_heads, self.num_groups, self.num_q_heads
+        d_k, d_v = self.d_k, self.d_v
+        tap_cache = self.conv_size - 1
+
+        q_r, k_r, v_r, b_r, w_r, f_r, o_gate = torch.split(proj_scan, self.split_sizes, dim=-1)
+
+        cs_in = proj_scan.new_zeros(B_eff, tap_cache, self.d_qkv_total)
+        x_qkv = torch.cat([q_r, k_r, v_r], dim=-1)
+        conv_seq = torch.cat([cs_in, x_qkv], dim=1)
+        conv_raw = conv_seq[:, 0:L, :].float() * self.conv_weight[0].float().view(1, 1, -1)
+        for tap in range(1, self.conv_size):
+            conv_raw = conv_raw + conv_seq[:, tap : tap + L, :].float() * self.conv_weight[tap].float().view(1, 1, -1)
+        conv_act = F.silu(conv_raw)
+
+        q_c, k_c, v_c = torch.split(conv_act, [self.d_q_total, self.d_k_total, self.d_v_total], dim=-1)
+        q_c = q_c.view(B_eff, L, Hq, d_k)
+        k_c = k_c.view(B_eff, L, H, d_k)
+        v = v_c.view(B_eff, L, H, d_v)
+
+        q = (q_c * torch.rsqrt(q_c.pow(2).sum(dim=-1, keepdim=True) + 1e-12)) * self.scale
+        k = k_c * torch.rsqrt(k_c.pow(2).sum(dim=-1, keepdim=True) + 1e-12)
+
+        b = torch.sigmoid(b_r.float()).view(B_eff, L, H, d_k) * (2.0 if self.allow_neg_eigval else 1.0)
+        w = torch.sigmoid(w_r.float()).view(B_eff, L, H, d_v)
+        g = -torch.exp(self.A_log.float()).view(1, 1, H, 1) * F.softplus(
+            f_r.float().view(B_eff, L, H, d_k) + self.dt_bias.float().view(1, 1, H, d_k)
+        )
+        if self.beta_guard:
+            b = _beta_guard_project_ref(k, b, g)
+
+        pad_len = (-L) % C
+        if pad_len > 0:
+            q = F.pad(q, (0, 0, 0, 0, 0, pad_len))
+            k = F.pad(k, (0, 0, 0, 0, 0, pad_len))
+            v = F.pad(v, (0, 0, 0, 0, 0, pad_len))
+            b = F.pad(b, (0, 0, 0, 0, 0, pad_len))
+            w = F.pad(w, (0, 0, 0, 0, 0, pad_len))
+            g = F.pad(g, (0, 0, 0, 0, 0, pad_len))
+
+        Lp = L + pad_len
+        num_chunks = Lp // C
+        S_curr = torch.zeros(B_eff, H, d_v, d_k, device=device, dtype=torch.float32)
+
+        if num_chunks > 0:
+            q_c = q.view(B_eff, num_chunks, C, Hq, d_k).permute(0, 1, 3, 2, 4)
+            k_c = k.view(B_eff, num_chunks, C, H, d_k).permute(0, 1, 3, 2, 4)
+            v_c = v.view(B_eff, num_chunks, C, H, d_v).permute(0, 1, 3, 2, 4)
+            b_c = b.view(B_eff, num_chunks, C, H, d_k).permute(0, 1, 3, 2, 4)
+            w_c = w.view(B_eff, num_chunks, C, H, d_v).permute(0, 1, 3, 2, 4)
+            g_c = g.view(B_eff, num_chunks, C, H, d_k).permute(0, 1, 3, 2, 4)
+
+            with torch.autocast(device_type=device.type, enabled=False):
+                G_log2 = torch.cumsum(g_c * _RCP_LN2, dim=-2)
+                BC = 16 if (C % 16 == 0) else C
+                n_sub = C // BC
+
+                e_base = b_c * k_c
+                sub_tril_strict = torch.tril(torch.ones(BC, BC, device=device, dtype=torch.bool), diagonal=-1)
+                sub_tril_incl = torch.tril(torch.ones(BC, BC, device=device, dtype=torch.bool), diagonal=0)
+                zero_blk = torch.zeros(B_eff, num_chunks, H, BC, BC, device=device, dtype=torch.float32)
+
+                T_rows = []
+                for i in range(n_sub):
+                    r0, r1 = i * BC, (i + 1) * BC
+                    G_i = G_log2[..., r0:r1, :]
+                    e_i = e_base[..., r0:r1, :]
+                    k_i = k_c[..., r0:r1, :]
+                    row_blocks = []
+                    for j in range(n_sub):
+                        if j < i:
+                            c0, c1 = j * BC, (j + 1) * BC
+                            g_ref = G_i[..., :1, :]
+                            e_tilde = e_i * torch.exp2(G_i - g_ref)
+                            G_j = G_log2[..., c0:c1, :]
+                            k_j = k_c[..., c0:c1, :]
+                            k_tilde = k_j * torch.exp2(g_ref - G_j)
+                            row_blocks.append(torch.matmul(e_tilde, k_tilde.transpose(-1, -2)))
+                        elif j == i:
+                            diff_ii = G_i.unsqueeze(-2) - G_i.unsqueeze(-3)
+                            mask_ii = sub_tril_strict.unsqueeze(-1)
+                            decay_ii = torch.where(mask_ii, torch.exp2(torch.where(mask_ii, diff_ii, 0.0)), 0.0)
+                            blk_ii = (e_i.unsqueeze(-2) * k_i.unsqueeze(-3) * decay_ii).sum(dim=-1)
+                            row_blocks.append(blk_ii)
+                        else:
+                            row_blocks.append(zero_blk)
+                    T_rows.append(torch.cat(row_blocks, dim=-1))
+                T = torch.cat(T_rows, dim=-2)
+
+                I = torch.eye(C, device=device, dtype=torch.float32).expand_as(T)
+                A = torch.linalg.solve_triangular(I + T, I, upper=False, unitriangular=True)
+
+                E_bar = torch.exp2(G_log2) * e_base
+                Z = w_c * v_c
+                Y = torch.matmul(A, E_bar)
+                U = torch.matmul(A, Z)
+
+                S_list = []
+                R_list = []
+                G_last = G_log2[..., -1:, :]
+                decay_C = torch.exp2(G_last)
+                K_tail = k_c * torch.exp2(G_last - G_log2)
+                for c in range(num_chunks):
+                    S_list.append(S_curr)
+                    R_c = U[:, c] - torch.matmul(Y[:, c], S_curr.transpose(-1, -2))
+                    R_list.append(R_c)
+                    S_curr = S_curr * decay_C[:, c] + torch.matmul(R_c.transpose(-1, -2), K_tail[:, c])
+
+                S_all = torch.stack(S_list, dim=1)
+                R_all = torch.stack(R_list, dim=1)
+
+                S_exp = S_all.unsqueeze(3).expand(B_eff, num_chunks, H, G, d_v, d_k).reshape(B_eff, num_chunks, Hq, d_v, d_k)
+                R_exp = R_all.unsqueeze(3).expand(B_eff, num_chunks, H, G, C, d_v).reshape(B_eff, num_chunks, Hq, C, d_v)
+                G_exp = G_log2.unsqueeze(3).expand(B_eff, num_chunks, H, G, C, d_k).reshape(B_eff, num_chunks, Hq, C, d_k)
+                k_exp = k_c.unsqueeze(3).expand(B_eff, num_chunks, H, G, C, d_k).reshape(B_eff, num_chunks, Hq, C, d_k)
+
+                O_inter = torch.matmul(q_c * torch.exp2(G_exp), S_exp.transpose(-1, -2))
+
+                zero_blk_q = torch.zeros(B_eff, num_chunks, Hq, BC, BC, device=device, dtype=torch.float32)
+                Aqk_rows = []
+                for i in range(n_sub):
+                    r0, r1 = i * BC, (i + 1) * BC
+                    G_i = G_exp[..., r0:r1, :]
+                    q_i = q_c[..., r0:r1, :]
+                    k_i = k_exp[..., r0:r1, :]
+                    row_blocks = []
+                    for j in range(n_sub):
+                        if j < i:
+                            c0, c1 = j * BC, (j + 1) * BC
+                            g_ref = G_i[..., :1, :]
+                            q_tilde = q_i * torch.exp2(G_i - g_ref)
+                            G_j = G_exp[..., c0:c1, :]
+                            k_j = k_exp[..., c0:c1, :]
+                            k_tilde = k_j * torch.exp2(g_ref - G_j)
+                            row_blocks.append(torch.matmul(q_tilde, k_tilde.transpose(-1, -2)))
+                        elif j == i:
+                            diff_ii = G_i.unsqueeze(-2) - G_i.unsqueeze(-3)
+                            mask_ii = sub_tril_incl.unsqueeze(-1)
+                            decay_ii = torch.where(mask_ii, torch.exp2(torch.where(mask_ii, diff_ii, 0.0)), 0.0)
+                            blk_ii = (q_i.unsqueeze(-2) * k_i.unsqueeze(-3) * decay_ii).sum(dim=-1)
+                            row_blocks.append(blk_ii)
+                        else:
+                            row_blocks.append(zero_blk_q)
+                    Aqk_rows.append(torch.cat(row_blocks, dim=-1))
+                A_qk = torch.cat(Aqk_rows, dim=-2)
+
+                O_intra = torch.matmul(A_qk, R_exp)
+                O_raw = (O_inter + O_intra).permute(0, 1, 3, 2, 4).reshape(B_eff, Lp, Hq, d_v)[:, :L]
+        else:
+            O_raw = torch.zeros(B_eff, 0, Hq, d_v, device=device, dtype=torch.float32)
+
+        o_norm = _rmsnorm_ref(O_raw, self.o_norm_weight.view(1, 1, 1, d_v), self.eps).reshape(B_eff, L, self.d_out_total)
+        out_tok_scan = o_norm.to(dtype) * F.silu(o_gate)
+        return out_tok_scan, S_curr
+
+    def _forward_batch_ref(
+        self,
+        x: torch.Tensor,
+        mode: ScanMode,
+        bidir: bool,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Full-graph-compatible dense 4D `(B, H, W, C)` PyTorch reference path."""
+        B, H, W, C_dim = x.shape
+        assert C_dim == self.d_model, f"Expected last dim {self.d_model}, got {C_dim}"
+        L = H * W
+
+        if B == 0 or L == 0:
+            batch_scan = B * (2 if bidir else 1)
+            empty_s = torch.zeros(
+                batch_scan, self.num_kv_heads, self.d_v, self.d_k,
+                device=x.device, dtype=torch.float32,
+            )
+            return x.new_empty(B, H, W, C_dim), empty_s
+
+        x_seq = x.reshape(B, L, C_dim)
+        x_in = _rmsnorm_ref(x_seq, self.norm1_weight, self.eps) if self.hidden_dim is not None else x_seq
+        proj = self.W_proj(x_in)
+
+        is_seq_fwd = (mode == ScanMode.SEQ_FWD)
+        if not is_seq_fwd:
+            perm, inv_perm = build_dense_scan_perm_torch(H, W, mode, x.device)
+        else:
+            perm = inv_perm = None
+
+        if bidir:
+            if is_seq_fwd:
+                proj_scan = torch.cat([proj, proj.flip(1)], dim=0)
+            else:
+                perm_rev = perm.flip(0)
+                inv_perm_rev = (L - 1) - inv_perm
+                proj_scan = torch.cat([proj.index_select(1, perm), proj.index_select(1, perm_rev)], dim=0)
+            out_tok_scan, final_states = self._run_chunkwise_batch_ref(proj_scan)
+            out_fwd_scan, out_rev_scan = out_tok_scan[:B], out_tok_scan[B:]
+            if is_seq_fwd:
+                out_fwd = out_fwd_scan
+                out_rev = out_rev_scan.flip(1)
+            else:
+                out_fwd = out_fwd_scan.index_select(1, inv_perm)
+                out_rev = out_rev_scan.index_select(1, inv_perm_rev)
+            out_tok = ((out_fwd.float() + out_rev.float()) * self.bidir_merge_scale).to(x.dtype)
+        else:
+            proj_scan = proj if is_seq_fwd else proj.index_select(1, perm)
+            out_tok_scan, final_states = self._run_chunkwise_batch_ref(proj_scan)
+            out_tok = out_tok_scan if is_seq_fwd else out_tok_scan.index_select(1, inv_perm)
+
+        y_mix = self.W_out(out_tok)
+        if self.hidden_dim is not None:
+            h = x_seq + y_mix
+            x_n2 = _rmsnorm_ref(h, self.norm2_weight, self.eps)
+            gate_part, up_part = self.mlp_W_gate_up(x_n2).chunk(2, dim=-1)
+            ffn = self.mlp_W_down(F.silu(gate_part) * up_part)
+            y = h + ffn
+        else:
+            y = y_mix
+
+        return y.reshape(B, H, W, C_dim), final_states
+
     def _forward_kernel(
         self,
         x_packed: torch.Tensor,
@@ -437,6 +658,19 @@ class VisionDeltaBlock(nn.Module):
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         mode = self.scan_mode if scan_mode is None else parse_scan_mode(scan_mode)
         bidir = self.bidirectional if bidirectional is None else bool(bidirectional)
+
+        if not use_kernel and cu_seqlens is None and grid_hw is None:
+            if x.dim() == 4:
+                y, final_states = self._forward_batch_ref(x, mode, bidir)
+                if return_states:
+                    return y, final_states
+                return y
+            if x.dim() == 3 and int(mode) < 2:
+                y4, final_states = self._forward_batch_ref(x.unsqueeze(1), mode, bidir)
+                y = y4.squeeze(1)
+                if return_states:
+                    return y, final_states
+                return y
 
         x_packed, cu, hw, orig_shape, static_key = self._normalize_input(x, cu_seqlens, grid_hw, mode)
 

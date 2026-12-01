@@ -379,7 +379,7 @@ def run_suite_phase2_runtime(device: torch.device, failures: List[str], quick: b
 
     compile_ok = True
     try:
-        compiled_fn = torch.compile(_boundary_roundtrip, backend="inductor")
+        compiled_fn = torch.compile(_boundary_roundtrip, backend="inductor", fullgraph=True)
         with torch.no_grad():
             c_out = compiled_fn(static_src, perm_2b_g, inv_fwd_g, inv_rev_g)
             e_out = _boundary_roundtrip(static_src, perm_2b_g, inv_fwd_g, inv_rev_g)
@@ -388,6 +388,81 @@ def run_suite_phase2_runtime(device: torch.device, failures: List[str], quick: b
         print(f"    [WARN] torch.compile skipped ({exc})")
         compile_ok = True
     _record(failures, "runtime/compile", "torch.compile boundary ops parity", compile_ok)
+
+    # 4b. Dense 4D vectorized chunkwise ref (_forward_batch_ref) vs packed token-by-token ref + fullgraph torch.compile
+    batch_ref_modes = (
+        ScanMode.ZIGZAG_HORIZ_FWD,
+        ScanMode.ZIGZAG_VERT_REV,
+        ScanMode.ZIGZAG_DIAG_MAIN_FWD,
+        ScanMode.ZIGZAG_DIAG_ANTI_REV,
+    )
+    for grid_h, grid_w in ((7, 9), (14, 14)):
+        for mode in (batch_ref_modes[:2] if quick else batch_ref_modes):
+            for bidir in (False, True):
+                blk_bref = VisionDeltaBlock(
+                    d_model=256, num_q_heads=4, num_kv_heads=2, hidden_dim=512,
+                    scan_mode=mode, bidirectional=bidir, allow_neg_eigval=True, beta_guard=True,
+                ).to(device=device, dtype=torch.float32)
+                x4 = (torch.randn(2, grid_h, grid_w, 256, device=device, dtype=torch.float32) * 0.3).requires_grad_(True)
+                x2 = x4.detach().reshape(2 * grid_h * grid_w, 256).clone().requires_grad_(True)
+                cu2, _ = make_cu_seqlens([grid_h * grid_w, grid_h * grid_w], device=device)
+                hw2 = torch.tensor([[grid_h, grid_w], [grid_h, grid_w]], dtype=torch.int32, device=device)
+
+                y4, s4 = blk_bref(x4, use_kernel=False, return_states=True)
+                y2, s2 = blk_bref(x2, cu_seqlens=cu2, grid_hw=hw2, use_kernel=False, return_states=True)
+                w4 = torch.randn_like(y4)
+                (y4 * w4).sum().backward()
+                g4 = x4.grad.detach().clone()
+                blk_bref.zero_grad(set_to_none=True)
+                (y2 * w4.reshape_as(y2)).sum().backward()
+                g2 = x2.grad.detach().reshape_as(x4)
+
+                par_ok = (
+                    torch.allclose(y4, y2.reshape_as(y4), atol=1e-4, rtol=1e-4)
+                    and torch.allclose(s4, s2, atol=1e-4, rtol=1e-4)
+                    and torch.allclose(g4, g2, atol=2e-4, rtol=2e-4)
+                )
+                _record(failures, "ref/batch_parity", f"{grid_h}x{grid_w}/{mode.name}/bidir={bidir}", par_ok)
+
+    class _RefCheck(torch.nn.Module):
+        def __init__(self, mod: VisionDeltaBlock) -> None:
+            super().__init__()
+            self.mod = mod
+
+        def forward(self, inp: torch.Tensor) -> torch.Tensor:
+            return self.mod(inp, use_kernel=False)
+
+    for mode, bidir in (
+        (ScanMode.ZIGZAG_HORIZ_FWD, False),
+        (ScanMode.ZIGZAG_DIAG_ANTI_FWD, True),
+    ):
+        blk_fc = VisionDeltaBlock(
+            d_model=256, num_q_heads=4, num_kv_heads=2, hidden_dim=512,
+            scan_mode=mode, bidirectional=bidir, allow_neg_eigval=True, beta_guard=True,
+        ).to(device=device, dtype=torch.float16)
+        x_fc1 = (torch.randn(2, 16, 16, 256, device=device, dtype=torch.float16) * 0.3).requires_grad_(True)
+        x_fc2 = x_fc1.detach().clone().requires_grad_(True)
+        if hasattr(torch, "_dynamo"):
+            torch._dynamo.reset()
+        blk_fc_eager = copy.deepcopy(blk_fc)
+        ref_mod = _RefCheck(blk_fc)
+        fullgraph_ok = False
+        try:
+            comp_ref = torch.compile(ref_mod, backend="inductor", fullgraph=True)
+            ye = blk_fc_eager(x_fc1, use_kernel=False)
+            wg = torch.randn_like(ye)
+            (ye * wg).sum().backward()
+            yc = comp_ref(x_fc2)
+            (yc * wg).sum().backward()
+            fullgraph_ok = (
+                torch.allclose(yc, ye, atol=2e-2, rtol=2e-2)
+                and torch.allclose(x_fc2.grad, x_fc1.grad, atol=5e-2, rtol=5e-2)
+                and torch.allclose(blk_fc.W_proj.weight.grad, blk_fc_eager.W_proj.weight.grad, atol=5e-2, rtol=5e-2)
+            )
+        except Exception as exc:
+            print(f"    [FAIL] fullgraph torch.compile ({mode.name}, bidir={bidir}): {exc}")
+            fullgraph_ok = False
+        _record(failures, "ref/fullgraph_compile", f"{mode.name}/bidir={bidir}", fullgraph_ok)
 
     # 5. Phase 2 Fused Boundary Parity, Varlen & A/B Match vs Phase 1
     if has_fused_boundary_ops():
