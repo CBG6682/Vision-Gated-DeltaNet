@@ -75,11 +75,13 @@ def _try_load_library() -> bool:
     _ensure_core_loaded()
 
     if _VISION_LOADED:
+        _register_fake_ops()
         return True
 
     if hasattr(torch.ops, "vision_deltanet") and hasattr(torch.ops.vision_deltanet, "build_scan_perm"):
         _VISION_LOADED = True
         _VISION_ERROR = None
+        _register_fake_ops()
         return True
 
     try:
@@ -88,6 +90,7 @@ def _try_load_library() -> bool:
         if hasattr(_C, "build_scan_perm"):
             _VISION_LOADED = True
             _VISION_ERROR = None
+            _register_fake_ops()
             return True
     except Exception as exc:
         _VISION_ERROR = exc
@@ -119,14 +122,12 @@ def _try_load_library() -> bool:
                 if hasattr(torch.ops, "vision_deltanet") and hasattr(torch.ops.vision_deltanet, "build_scan_perm"):
                     _VISION_LOADED = True
                     _VISION_ERROR = None
+                    _register_fake_ops()
                     return True
             except Exception as exc:
                 _VISION_ERROR = exc
 
     return _VISION_LOADED
-
-
-_try_load_library()
 
 
 class _CoreOpsProxy:
@@ -190,7 +191,18 @@ def has_fused_boundary_ops() -> bool:
 # 2. FakeTensor Metadata Registration for torch.compile
 # =========================================================================
 
-if hasattr(torch.library, "register_fake"):
+_FAKE_REGISTERED = False
+
+
+def _register_fake_ops() -> None:
+    """Register FakeTensor kernels once vision_deltanet._C operators exist in torch.ops."""
+    global _FAKE_REGISTERED
+    if _FAKE_REGISTERED or not hasattr(torch.library, "register_fake"):
+        return
+    ns = getattr(torch.ops, "vision_deltanet", None)
+    if ns is None or not hasattr(ns, "build_scan_perm"):
+        return
+
     @torch.library.register_fake("vision_deltanet::build_scan_perm")
     def _fake_build_scan_perm(
         cu_seq_lens: torch.Tensor,
@@ -234,137 +246,146 @@ if hasattr(torch.library, "register_fake"):
     ) -> torch.Tensor:
         return src_2b.new_empty((total_L, src_2b.shape[1]))
 
-    @torch.library.register_fake("vision_deltanet::vision_proj_conv_prep_fwd")
-    def _fake_vision_proj_conv_prep_fwd(
-        proj: torch.Tensor,
-        conv_weight: torch.Tensor,
-        A_log: torch.Tensor,
-        dt_bias: torch.Tensor,
-        perm_scan: torch.Tensor,
-        cu_seq_lens_scan: torch.Tensor,
-        num_q_heads: int,
-        num_kv_heads: int,
-        d_k: int = 64,
-        d_v: int = 64,
-        conv_size: int = 4,
-        chunk_size: int = 64,
-        scale: float = 0.125,
-        allow_neg_eigval: bool = False,
-        beta_guard: bool = True,
-        is_training: bool = True,
-        has_perm: bool = True,
-    ):
-        N_scan = perm_scan.shape[0] if has_perm else proj.shape[0]
-        q_h = proj.new_empty((num_q_heads, N_scan, d_k))
-        k_h = proj.new_empty((num_kv_heads, N_scan, d_k))
-        v_h = proj.new_empty((num_kv_heads, N_scan, d_v))
-        b_eff_h = proj.new_empty((num_kv_heads, N_scan, d_k))
-        w_h = proj.new_empty((num_kv_heads, N_scan, d_v))
-        G_log2_h = proj.new_empty((num_kv_heads, N_scan, d_k), dtype=torch.float32)
-        q_inv_norm = proj.new_empty((num_q_heads, N_scan) if is_training else (0,), dtype=torch.float32)
-        k_inv_norm = proj.new_empty((num_kv_heads, N_scan) if is_training else (0,), dtype=torch.float32)
-        return q_h, k_h, v_h, b_eff_h, w_h, G_log2_h, q_inv_norm, k_inv_norm
+    if hasattr(ns, "vision_proj_conv_prep_fwd"):
+        @torch.library.register_fake("vision_deltanet::vision_proj_conv_prep_fwd")
+        def _fake_vision_proj_conv_prep_fwd(
+            proj: torch.Tensor,
+            conv_weight: torch.Tensor,
+            A_log: torch.Tensor,
+            dt_bias: torch.Tensor,
+            perm_scan: torch.Tensor,
+            cu_seq_lens_scan: torch.Tensor,
+            num_q_heads: int,
+            num_kv_heads: int,
+            d_k: int = 64,
+            d_v: int = 64,
+            conv_size: int = 4,
+            chunk_size: int = 64,
+            scale: float = 0.125,
+            allow_neg_eigval: bool = False,
+            beta_guard: bool = True,
+            is_training: bool = True,
+            has_perm: bool = True,
+        ):
+            N_scan = perm_scan.shape[0] if has_perm else proj.shape[0]
+            q_h = proj.new_empty((num_q_heads, N_scan, d_k))
+            k_h = proj.new_empty((num_kv_heads, N_scan, d_k))
+            v_h = proj.new_empty((num_kv_heads, N_scan, d_v))
+            b_eff_h = proj.new_empty((num_kv_heads, N_scan, d_k))
+            w_h = proj.new_empty((num_kv_heads, N_scan, d_v))
+            G_log2_h = proj.new_empty((num_kv_heads, N_scan, d_k), dtype=torch.float32)
+            q_inv_norm = proj.new_empty((num_q_heads, N_scan) if is_training else (0,), dtype=torch.float32)
+            k_inv_norm = proj.new_empty((num_kv_heads, N_scan) if is_training else (0,), dtype=torch.float32)
+            return q_h, k_h, v_h, b_eff_h, w_h, G_log2_h, q_inv_norm, k_inv_norm
 
-    @torch.library.register_fake("vision_deltanet::vision_proj_conv_prep_bwd")
-    def _fake_vision_proj_conv_prep_bwd(
-        dq_h: torch.Tensor,
-        dk_h: torch.Tensor,
-        dv_h: torch.Tensor,
-        db_h: torch.Tensor,
-        dw_h: torch.Tensor,
-        dG_h: torch.Tensor,
-        proj: torch.Tensor,
-        conv_weight: torch.Tensor,
-        A_log: torch.Tensor,
-        dt_bias: torch.Tensor,
-        q_inv_norm: torch.Tensor,
-        k_inv_norm: torch.Tensor,
-        perm_scan: torch.Tensor,
-        inv_perm_fwd: torch.Tensor,
-        inv_perm_rev: Optional[torch.Tensor],
-        cu_seq_lens_scan: torch.Tensor,
-        d_proj_inout: torch.Tensor,
-        num_q_heads: int,
-        num_kv_heads: int,
-        d_k: int = 64,
-        d_v: int = 64,
-        conv_size: int = 4,
-        chunk_size: int = 64,
-        scale: float = 0.125,
-        allow_neg_eigval: bool = False,
-        has_perm: bool = True,
-        bidirectional: bool = False,
-    ):
-        d_conv_weight = torch.empty_like(conv_weight)
-        d_A_log = torch.empty_like(A_log)
-        d_dt_bias = torch.empty_like(dt_bias)
-        return d_proj_inout, d_conv_weight, d_A_log, d_dt_bias
+    if hasattr(ns, "vision_proj_conv_prep_bwd"):
+        @torch.library.register_fake("vision_deltanet::vision_proj_conv_prep_bwd")
+        def _fake_vision_proj_conv_prep_bwd(
+            dq_h: torch.Tensor,
+            dk_h: torch.Tensor,
+            dv_h: torch.Tensor,
+            db_h: torch.Tensor,
+            dw_h: torch.Tensor,
+            dG_h: torch.Tensor,
+            proj: torch.Tensor,
+            conv_weight: torch.Tensor,
+            A_log: torch.Tensor,
+            dt_bias: torch.Tensor,
+            q_inv_norm: torch.Tensor,
+            k_inv_norm: torch.Tensor,
+            perm_scan: torch.Tensor,
+            inv_perm_fwd: torch.Tensor,
+            inv_perm_rev: Optional[torch.Tensor],
+            cu_seq_lens_scan: torch.Tensor,
+            d_proj_inout: torch.Tensor,
+            num_q_heads: int,
+            num_kv_heads: int,
+            d_k: int = 64,
+            d_v: int = 64,
+            conv_size: int = 4,
+            chunk_size: int = 64,
+            scale: float = 0.125,
+            allow_neg_eigval: bool = False,
+            has_perm: bool = True,
+            bidirectional: bool = False,
+        ):
+            d_conv_weight = torch.empty_like(conv_weight)
+            d_A_log = torch.empty_like(A_log)
+            d_dt_bias = torch.empty_like(dt_bias)
+            return d_proj_inout, d_conv_weight, d_A_log, d_dt_bias
 
-    @torch.library.register_fake("vision_deltanet::vision_output_combine_fwd")
-    def _fake_vision_output_combine_fwd(
-        q_h: torch.Tensor,
-        k_h: torch.Tensor,
-        G_log2_h: torch.Tensor,
-        S_list: torch.Tensor,
-        R_list: torch.Tensor,
-        proj: torch.Tensor,
-        o_norm_weight: torch.Tensor,
-        perm_scan: torch.Tensor,
-        inv_perm_fwd: torch.Tensor,
-        inv_perm_rev: Optional[torch.Tensor],
-        cu_seq_lens_scan: torch.Tensor,
-        total_L: int,
-        num_q_heads: int,
-        num_kv_heads: int,
-        d_k: int = 64,
-        d_v: int = 64,
-        chunk_size: int = 64,
-        eps: float = 1e-5,
-        bidir_merge_scale: float = 0.5,
-        is_training: bool = True,
-        has_perm: bool = True,
-        bidirectional: bool = False,
-    ):
-        N_scan = q_h.shape[1]
-        out_tok = proj.new_empty((total_L, num_q_heads * d_v))
-        O_raw = proj.new_empty((num_q_heads, N_scan, d_v) if is_training else (0,))
-        o_rstd = proj.new_empty((num_q_heads, N_scan) if is_training else (0,), dtype=torch.float32)
-        return out_tok, O_raw, o_rstd
+    if hasattr(ns, "vision_output_combine_fwd"):
+        @torch.library.register_fake("vision_deltanet::vision_output_combine_fwd")
+        def _fake_vision_output_combine_fwd(
+            q_h: torch.Tensor,
+            k_h: torch.Tensor,
+            G_log2_h: torch.Tensor,
+            S_list: torch.Tensor,
+            R_list: torch.Tensor,
+            proj: torch.Tensor,
+            o_norm_weight: torch.Tensor,
+            perm_scan: torch.Tensor,
+            inv_perm_fwd: torch.Tensor,
+            inv_perm_rev: Optional[torch.Tensor],
+            cu_seq_lens_scan: torch.Tensor,
+            total_L: int,
+            num_q_heads: int,
+            num_kv_heads: int,
+            d_k: int = 64,
+            d_v: int = 64,
+            chunk_size: int = 64,
+            eps: float = 1e-5,
+            bidir_merge_scale: float = 0.5,
+            is_training: bool = True,
+            has_perm: bool = True,
+            bidirectional: bool = False,
+        ):
+            N_scan = q_h.shape[1]
+            out_tok = proj.new_empty((total_L, num_q_heads * d_v))
+            O_raw = proj.new_empty((num_q_heads, N_scan, d_v) if is_training else (0,))
+            o_rstd = proj.new_empty((num_q_heads, N_scan) if is_training else (0,), dtype=torch.float32)
+            return out_tok, O_raw, o_rstd
 
-    @torch.library.register_fake("vision_deltanet::vision_output_combine_bwd")
-    def _fake_vision_output_combine_bwd(
-        grad_out_tok: torch.Tensor,
-        O_raw: torch.Tensor,
-        o_rstd: torch.Tensor,
-        proj: torch.Tensor,
-        o_norm_weight: torch.Tensor,
-        q_h: torch.Tensor,
-        k_h: torch.Tensor,
-        G_log2_h: torch.Tensor,
-        S_list: torch.Tensor,
-        R_list: torch.Tensor,
-        perm_scan: torch.Tensor,
-        inv_perm_fwd: torch.Tensor,
-        inv_perm_rev: Optional[torch.Tensor],
-        cu_seq_lens_scan: torch.Tensor,
-        d_proj_inout: torch.Tensor,
-        total_L: int,
-        num_q_heads: int,
-        num_kv_heads: int,
-        d_k: int = 64,
-        d_v: int = 64,
-        chunk_size: int = 64,
-        bidir_merge_scale: float = 0.5,
-        has_perm: bool = True,
-        bidirectional: bool = False,
-    ):
-        dq_h = torch.empty_like(q_h)
-        dk_ext = torch.empty_like(k_h)
-        dG_ext = torch.empty_like(G_log2_h)
-        dR_out = torch.empty_like(R_list)
-        dS_out = torch.empty_like(S_list)
-        d_o_norm_weight = torch.empty_like(o_norm_weight)
-        return dq_h, dk_ext, dG_ext, dR_out, dS_out, d_o_norm_weight, d_proj_inout
+    if hasattr(ns, "vision_output_combine_bwd"):
+        @torch.library.register_fake("vision_deltanet::vision_output_combine_bwd")
+        def _fake_vision_output_combine_bwd(
+            grad_out_tok: torch.Tensor,
+            O_raw: torch.Tensor,
+            o_rstd: torch.Tensor,
+            proj: torch.Tensor,
+            o_norm_weight: torch.Tensor,
+            q_h: torch.Tensor,
+            k_h: torch.Tensor,
+            G_log2_h: torch.Tensor,
+            S_list: torch.Tensor,
+            R_list: torch.Tensor,
+            perm_scan: torch.Tensor,
+            inv_perm_fwd: torch.Tensor,
+            inv_perm_rev: Optional[torch.Tensor],
+            cu_seq_lens_scan: torch.Tensor,
+            d_proj_inout: torch.Tensor,
+            total_L: int,
+            num_q_heads: int,
+            num_kv_heads: int,
+            d_k: int = 64,
+            d_v: int = 64,
+            chunk_size: int = 64,
+            bidir_merge_scale: float = 0.5,
+            has_perm: bool = True,
+            bidirectional: bool = False,
+        ):
+            dq_h = torch.empty_like(q_h)
+            dk_ext = torch.empty_like(k_h)
+            dG_ext = torch.empty_like(G_log2_h)
+            dR_out = torch.empty_like(R_list)
+            dS_out = torch.empty_like(S_list)
+            d_o_norm_weight = torch.empty_like(o_norm_weight)
+            return dq_h, dk_ext, dG_ext, dR_out, dS_out, d_o_norm_weight, d_proj_inout
+
+    _FAKE_REGISTERED = True
+
+
+_try_load_library()
 
 
 # =========================================================================
