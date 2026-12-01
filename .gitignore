@@ -1,0 +1,31 @@
+# Build and packaging artifacts
+build/
+dist/
+*.egg-info/
+*.so
+*.o
+*.a
+
+# Track pre-compiled binary extension and wheel distributions
+!vision_deltanet/_C*.so
+!wheels/
+!wheels/*.whl
+
+# Bytecode and cache
+__pycache__/
+*.py[cod]
+*$py.class
+.cache/
+
+# Standalone root cutlass scratch directory
+/cutlass/
+
+# Local prompts, design docs, and Nsight Compute profiles (do not publish)
+Prompt/
+prompt/
+design.md
+*.ncu-rep
+benchmark/*.png
+.ipynb_checkpoints/
+.vscode/
+.idea/

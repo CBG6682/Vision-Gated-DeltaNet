@@ -1,0 +1,5 @@
+torch>=2.0.0
+setuptools>=61.0
+wheel
+ninja
+deltanet_v2 @ git+https://github.com/CBG6682/Varlen-Gated-DeltaNet.git
