@@ -1,12 +1,12 @@
 """
-Benchmark: Vision & Bidirectional Gated DeltaNet-2 vs PyTorch Reference vs ViT SDPA.
+Benchmark: Vision & Bidirectional Gated DeltaNet-2 vs PyTorch Reference vs ViT Eager/SDPA.
 
 Evaluates:
   - Part A: Pure token mixer scaling across vision resolutions (14x14 to 128x128, L=196..16384):
-            PyTorch Reference (Unfused & Compiled), ViT Attention (SDPA),
+            PyTorch Reference (Unfused & Compiled), ViT Attention (Eager & SDPA),
             Vision-GDN2 Unidir (SEQ_FWD, ZIGZAG_HORIZ_FWD, ZIGZAG_VERT_FWD, ZIGZAG_DIAG_ANTI_FWD),
             and Vision-GDN2 Bidir (2B fused single-launch).
-  - Part B: 4-Layer Stack with SwiGLU MLP (Alternating Zigzag & Bidirectional) vs 4-Layer ViT SDPA Stack.
+  - Part B: 4-Layer Stack with SwiGLU MLP (Alternating Zigzag & Bidirectional) vs 4-Layer ViT Eager/SDPA Stack.
 
 Supports --ab-phases, --save-plot, --save-md, and --save-json.
 """
@@ -107,9 +107,16 @@ def run_part_a_resolution_benchmark(
 
             variants.append(("PyTorch Ref (Compiled)", _build_ref_compiled, lambda m, xi: m(xi), False))
 
+        def _build_vit_eager():
+            return ViTSDPABlock(
+                d_model=d_model, num_q_heads=num_q_heads, num_kv_heads=num_kv_heads, hidden_dim=None, use_sdpa=False,
+            ).to(device=device, dtype=dtype).train()
+
+        variants.append(("ViT Attention (Eager)", _build_vit_eager, lambda m, xi: m(xi), False))
+
         def _build_vit():
             return ViTSDPABlock(
-                d_model=d_model, num_q_heads=num_q_heads, num_kv_heads=num_kv_heads, hidden_dim=None,
+                d_model=d_model, num_q_heads=num_q_heads, num_kv_heads=num_kv_heads, hidden_dim=None, use_sdpa=True,
             ).to(device=device, dtype=dtype).train()
 
         variants.append(("ViT Attention (SDPA)", _build_vit, lambda m, xi: m(xi), False))
@@ -231,9 +238,15 @@ def run_part_b_stack_benchmark(
 
         stack_specs = [
             (
+                "ViT Eager Stack",
+                lambda: torch.nn.Sequential(
+                    *[ViTSDPABlock(d_model, num_q_heads, num_kv_heads, hidden_dim=hidden_dim, use_sdpa=False) for _ in range(depth)]
+                ).to(device=device, dtype=dtype).train(),
+            ),
+            (
                 "ViT SDPA Stack",
                 lambda: torch.nn.Sequential(
-                    *[ViTSDPABlock(d_model, num_q_heads, num_kv_heads, hidden_dim=hidden_dim) for _ in range(depth)]
+                    *[ViTSDPABlock(d_model, num_q_heads, num_kv_heads, hidden_dim=hidden_dim, use_sdpa=True) for _ in range(depth)]
                 ).to(device=device, dtype=dtype).train(),
             ),
             (
@@ -302,6 +315,7 @@ def save_benchmark_plot(part_a: List[Dict[str, Any]], part_b: List[Dict[str, Any
     fig.suptitle("Vision-Gated-DeltaNet Benchmark (NVIDIA Turing SM75, FP16)", fontsize=14, fontweight="bold")
 
     plot_methods = [
+        ("ViT Attention (Eager)", "#FF7043", "x:"),
         ("ViT Attention (SDPA)", "#607D8B", "o--"),
         ("Vision-GDN2 HORIZ_FWD", "#0288D1", "s-"),
         ("Vision-GDN2 VERT_FWD", "#38BDF8", "^-"),
@@ -339,14 +353,16 @@ def save_benchmark_plot(part_a: List[Dict[str, Any]], part_b: List[Dict[str, Any
     ax3, ax4 = axes[1, 0], axes[1, 1]
     res_labels = sorted({r["res"] for r in part_b}, key=lambda s: int(s.split("x")[0]))
     stack_methods = [
+        ("ViT Eager Stack", "#FF7043"),
         ("ViT SDPA Stack", "#607D8B"),
         ("Vision-GDN2 Alternating Stack", "#0288D1"),
         ("Vision-GDN2 Bidirectional Stack", "#7C4DFF"),
     ]
     x_pos = list(range(len(res_labels)))
-    width = 0.25
+    width = 0.20
+    center_shift = 0.5 * (len(stack_methods) - 1)
     for m_idx, (m_name, color) in enumerate(stack_methods):
-        offsets = [x + (m_idx - 1) * width for x in x_pos]
+        offsets = [x + (m_idx - center_shift) * width for x in x_pos]
         tok_vals = []
         vram_vals = []
         for rl in res_labels:

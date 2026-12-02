@@ -321,7 +321,7 @@ def compute_vision_deltanet_flops(
 
 
 class ViTSDPABlock(nn.Module):
-    """Standard ViT Attention block using PyTorch `scaled_dot_product_attention` (+ optional SwiGLU MLP)."""
+    """Standard ViT Attention block using PyTorch SDPA or eager softmax (+ optional SwiGLU MLP)."""
 
     def __init__(
         self,
@@ -331,6 +331,7 @@ class ViTSDPABlock(nn.Module):
         head_dim: int = 64,
         hidden_dim: Optional[int] = None,
         eps: float = 1e-5,
+        use_sdpa: bool = True,
     ) -> None:
         super().__init__()
         self.d_model = d_model
@@ -340,6 +341,7 @@ class ViTSDPABlock(nn.Module):
         self.head_dim = head_dim
         self.hidden_dim = hidden_dim
         self.eps = eps
+        self.use_sdpa = bool(use_sdpa)
 
         self.d_q = num_q_heads * head_dim
         self.d_kv = num_kv_heads * head_dim
@@ -373,7 +375,12 @@ class ViTSDPABlock(nn.Module):
             k = k.repeat_interleave(self.num_groups, dim=1)
             v = v.repeat_interleave(self.num_groups, dim=1)
 
-        attn = F.scaled_dot_product_attention(q, k, v, is_causal=False)
+        if self.use_sdpa:
+            attn = F.scaled_dot_product_attention(q, k, v, is_causal=False)
+        else:
+            scores = torch.matmul(q, k.transpose(-2, -1)) * (self.head_dim ** -0.5)
+            attn_weights = F.softmax(scores, dim=-1, dtype=torch.float32).to(q.dtype)
+            attn = torch.matmul(attn_weights, v)
         attn = attn.transpose(1, 2).reshape(B, -1, self.d_q)
         y_mix = self.proj(attn)
 
