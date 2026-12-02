@@ -9,82 +9,43 @@
 namespace vision_binding_detail {
 
 // Thin wrappers accepting const at::Tensor& for PyTorch dispatcher compatibility
-// while still mutating d_proj_inout in place via shared TensorImpl.
+// while still mutating *_inout buffers in place via shared TensorImpl.
 
-std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor>
-vision_proj_conv_prep_bwd_bind(
-    const at::Tensor& dq_h,
-    const at::Tensor& dk_h,
-    const at::Tensor& dv_h,
-    const at::Tensor& db_h,
-    const at::Tensor& dw_h,
-    const at::Tensor& dG_h,
-    const at::Tensor& proj,
-    const at::Tensor& conv_weight,
-    const at::Tensor& A_log,
-    const at::Tensor& dt_bias,
-    const at::Tensor& q_inv_norm,
-    const at::Tensor& k_inv_norm,
-    const at::Tensor& perm_scan,
-    const at::Tensor& inv_perm_fwd,
-    const std::optional<at::Tensor>& inv_perm_rev,
-    const at::Tensor& cu_seq_lens_scan,
-    const at::Tensor& d_proj_inout,
-    int64_t num_q_heads,
-    int64_t num_kv_heads,
-    int64_t d_k,
-    int64_t d_v,
-    int64_t conv_size,
-    int64_t chunk_size,
-    double scale,
-    bool allow_neg_eigval,
-    bool has_perm,
-    bool bidirectional
-) {
-    at::Tensor d_proj_mut = d_proj_inout;
-    return vision_proj_conv_prep_bwd(
-        dq_h, dk_h, dv_h, db_h, dw_h, dG_h,
-        proj, conv_weight, A_log, dt_bias, q_inv_norm, k_inv_norm,
-        perm_scan, inv_perm_fwd, inv_perm_rev, cu_seq_lens_scan, d_proj_mut,
-        num_q_heads, num_kv_heads, d_k, d_v, conv_size, chunk_size,
-        scale, allow_neg_eigval, has_perm, bidirectional
-    );
-}
-
-std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>
-vision_output_combine_bwd_bind(
-    const at::Tensor& grad_out_tok,
-    const at::Tensor& O_raw,
-    const at::Tensor& o_rstd,
-    const at::Tensor& proj,
-    const at::Tensor& o_norm_weight,
-    const at::Tensor& q_h,
+std::tuple<at::Tensor, at::Tensor, at::Tensor>
+vision_output_combine_fwd_bind(
+    const at::Tensor& q_h_inout,
     const at::Tensor& k_h,
     const at::Tensor& G_log2_h,
     const at::Tensor& S_list,
     const at::Tensor& R_list,
+    const at::Tensor& o_gate_inout,
+    const at::Tensor& o_norm_weight,
     const at::Tensor& perm_scan,
     const at::Tensor& inv_perm_fwd,
     const std::optional<at::Tensor>& inv_perm_rev,
     const at::Tensor& cu_seq_lens_scan,
-    const at::Tensor& d_proj_inout,
     int64_t total_L,
     int64_t num_q_heads,
     int64_t num_kv_heads,
     int64_t d_k,
     int64_t d_v,
     int64_t chunk_size,
+    double eps,
     double bidir_merge_scale,
+    bool is_training,
     bool has_perm,
-    bool bidirectional
+    bool bidirectional,
+    bool inplace_ogate,
+    bool inplace_q_to_oraw
 ) {
-    at::Tensor d_proj_mut = d_proj_inout;
-    return vision_output_combine_bwd(
-        grad_out_tok, O_raw, o_rstd, proj, o_norm_weight,
-        q_h, k_h, G_log2_h, S_list, R_list,
-        perm_scan, inv_perm_fwd, inv_perm_rev, cu_seq_lens_scan, d_proj_mut,
+    at::Tensor q_mut     = q_h_inout;
+    at::Tensor ogate_mut = o_gate_inout;
+    return vision_output_combine_fwd(
+        q_mut, k_h, G_log2_h, S_list, R_list, ogate_mut, o_norm_weight,
+        perm_scan, inv_perm_fwd, inv_perm_rev, cu_seq_lens_scan,
         total_L, num_q_heads, num_kv_heads, d_k, d_v, chunk_size,
-        bidir_merge_scale, has_perm, bidirectional
+        eps, bidir_merge_scale, is_training, has_perm, bidirectional,
+        inplace_ogate, inplace_q_to_oraw
     );
 }
 
@@ -206,40 +167,7 @@ TORCH_LIBRARY(vision_deltanet, m) {
         "-> Tensor"
     );
 
-    // Phase 2: Fused Projection Epilogue & Output Combine Merge
-    m.def(
-        "vision_proj_conv_prep_fwd(Tensor proj, Tensor conv_weight, Tensor A_log, Tensor dt_bias, "
-        "Tensor perm_scan, Tensor cu_seq_lens_scan, int num_q_heads, int num_kv_heads, "
-        "int d_k=64, int d_v=64, int conv_size=4, int chunk_size=64, float scale=0.125, "
-        "bool allow_neg_eigval=False, bool beta_guard=True, bool is_training=True, bool has_perm=True) "
-        "-> (Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor)"
-    );
-    m.def(
-        "vision_proj_conv_prep_bwd(Tensor dq_h, Tensor dk_h, Tensor dv_h, Tensor db_h, Tensor dw_h, Tensor dG_h, "
-        "Tensor proj, Tensor conv_weight, Tensor A_log, Tensor dt_bias, Tensor q_inv_norm, Tensor k_inv_norm, "
-        "Tensor perm_scan, Tensor inv_perm_fwd, Tensor? inv_perm_rev, Tensor cu_seq_lens_scan, Tensor d_proj_inout, "
-        "int num_q_heads, int num_kv_heads, int d_k=64, int d_v=64, int conv_size=4, int chunk_size=64, "
-        "float scale=0.125, bool allow_neg_eigval=False, bool has_perm=True, bool bidirectional=False) "
-        "-> (Tensor, Tensor, Tensor, Tensor)"
-    );
-    m.def(
-        "vision_output_combine_fwd(Tensor q_h, Tensor k_h, Tensor G_log2_h, Tensor S_list, Tensor R_list, "
-        "Tensor proj, Tensor o_norm_weight, Tensor perm_scan, Tensor inv_perm_fwd, Tensor? inv_perm_rev, "
-        "Tensor cu_seq_lens_scan, int total_L, int num_q_heads, int num_kv_heads, int d_k=64, int d_v=64, "
-        "int chunk_size=64, float eps=1e-5, float bidir_merge_scale=0.5, bool is_training=True, "
-        "bool has_perm=True, bool bidirectional=False) "
-        "-> (Tensor, Tensor, Tensor)"
-    );
-    m.def(
-        "vision_output_combine_bwd(Tensor grad_out_tok, Tensor O_raw, Tensor o_rstd, Tensor proj, Tensor o_norm_weight, "
-        "Tensor q_h, Tensor k_h, Tensor G_log2_h, Tensor S_list, Tensor R_list, Tensor perm_scan, "
-        "Tensor inv_perm_fwd, Tensor? inv_perm_rev, Tensor cu_seq_lens_scan, Tensor d_proj_inout, "
-        "int total_L, int num_q_heads, int num_kv_heads, int d_k=64, int d_v=64, int chunk_size=64, "
-        "float bidir_merge_scale=0.5, bool has_perm=True, bool bidirectional=False) "
-        "-> (Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor)"
-    );
-
-    // Phase 3: Memory-Optimized Sliced Boundary Forward & In-Place Backward Ops
+    // Sliced Projection Epilogue, In-Place Output Combine & Core Backward Ops
     m.def(
         "vision_conv_act_l2_fwd(Tensor x_qkv, Tensor conv_weight, Tensor perm_scan, Tensor cu_seq_lens_scan, "
         "int num_q_heads, int num_kv_heads, int d_k=64, int d_v=64, int conv_size=4, int chunk_size=64, "
@@ -250,6 +178,14 @@ TORCH_LIBRARY(vision_deltanet, m) {
         "vision_gates_decay_fwd(Tensor x_bwf, Tensor k_h, Tensor A_log, Tensor dt_bias, "
         "Tensor perm_scan, Tensor cu_seq_lens_scan, int num_kv_heads, int d_k=64, int d_v=64, int chunk_size=64, "
         "bool allow_neg_eigval=False, bool beta_guard=True, bool has_perm=True) "
+        "-> (Tensor, Tensor, Tensor)"
+    );
+    m.def(
+        "vision_output_combine_fwd(Tensor q_h_inout, Tensor k_h, Tensor G_log2_h, Tensor S_list, Tensor R_list, "
+        "Tensor o_gate_inout, Tensor o_norm_weight, Tensor perm_scan, Tensor inv_perm_fwd, Tensor? inv_perm_rev, "
+        "Tensor cu_seq_lens_scan, int total_L, int num_q_heads, int num_kv_heads, int d_k=64, int d_v=64, "
+        "int chunk_size=64, float eps=1e-5, float bidir_merge_scale=0.5, bool is_training=True, "
+        "bool has_perm=True, bool bidirectional=False, bool inplace_ogate=False, bool inplace_q_to_oraw=False) "
         "-> (Tensor, Tensor, Tensor)"
     );
     m.def(
@@ -289,12 +225,9 @@ TORCH_LIBRARY_IMPL(vision_deltanet, CUDA, m) {
     m.impl("gather_rows_bwd",                   &vision_gather_rows_bwd);
     m.impl("dual_gather_add_fwd",               &vision_dual_gather_add_fwd);
     m.impl("dual_gather_add_bwd",               &vision_dual_gather_add_bwd);
-    m.impl("vision_proj_conv_prep_fwd",         &vision_proj_conv_prep_fwd);
-    m.impl("vision_proj_conv_prep_bwd",         &vision_binding_detail::vision_proj_conv_prep_bwd_bind);
-    m.impl("vision_output_combine_fwd",         &vision_output_combine_fwd);
-    m.impl("vision_output_combine_bwd",         &vision_binding_detail::vision_output_combine_bwd_bind);
     m.impl("vision_conv_act_l2_fwd",            &vision_conv_act_l2_fwd);
     m.impl("vision_gates_decay_fwd",            &vision_gates_decay_fwd);
+    m.impl("vision_output_combine_fwd",         &vision_binding_detail::vision_output_combine_fwd_bind);
     m.impl("vision_conv_act_l2_bwd_inplace",    &vision_binding_detail::vision_conv_act_l2_bwd_inplace_bind);
     m.impl("vision_gates_decay_bwd_inplace",    &vision_binding_detail::vision_gates_decay_bwd_inplace_bind);
     m.impl("vision_out_norm_swiglu_bwd_inplace",&vision_binding_detail::vision_out_norm_swiglu_bwd_inplace_bind);
@@ -357,71 +290,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     );
 
     m.def(
-        "vision_proj_conv_prep_fwd",
-        &vision_proj_conv_prep_fwd,
-        "Fused permuted ShortConv1D + SiLU + L2-norm + gates + beta_guard + decay cumsum fwd",
-        py::arg("proj"),
-        py::arg("conv_weight"),
-        py::arg("A_log"),
-        py::arg("dt_bias"),
-        py::arg("perm_scan"),
-        py::arg("cu_seq_lens_scan"),
-        py::arg("num_q_heads"),
-        py::arg("num_kv_heads"),
-        py::arg("d_k") = 64,
-        py::arg("d_v") = 64,
-        py::arg("conv_size") = 4,
-        py::arg("chunk_size") = 64,
-        py::arg("scale") = 0.125,
-        py::arg("allow_neg_eigval") = false,
-        py::arg("beta_guard") = true,
-        py::arg("is_training") = true,
-        py::arg("has_perm") = true
-    );
-
-    m.def(
-        "vision_proj_conv_prep_bwd",
-        &vision_binding_detail::vision_proj_conv_prep_bwd_bind,
-        "Fused permuted ShortConv1D + L2-norm + gates + decay bwd without atomicAdd on d_proj",
-        py::arg("dq_h"),
-        py::arg("dk_h"),
-        py::arg("dv_h"),
-        py::arg("db_h"),
-        py::arg("dw_h"),
-        py::arg("dG_h"),
-        py::arg("proj"),
-        py::arg("conv_weight"),
-        py::arg("A_log"),
-        py::arg("dt_bias"),
-        py::arg("q_inv_norm"),
-        py::arg("k_inv_norm"),
-        py::arg("perm_scan"),
-        py::arg("inv_perm_fwd"),
-        py::arg("inv_perm_rev") = py::none(),
-        py::arg("cu_seq_lens_scan"),
-        py::arg("d_proj_inout"),
-        py::arg("num_q_heads"),
-        py::arg("num_kv_heads"),
-        py::arg("d_k") = 64,
-        py::arg("d_v") = 64,
-        py::arg("conv_size") = 4,
-        py::arg("chunk_size") = 64,
-        py::arg("scale") = 0.125,
-        py::arg("allow_neg_eigval") = false,
-        py::arg("has_perm") = true,
-        py::arg("bidirectional") = false
-    );
-
-    m.def(
         "vision_output_combine_fwd",
-        &vision_output_combine_fwd,
+        &vision_binding_detail::vision_output_combine_fwd_bind,
         "Fused SM75 MMA output combine + permuted/bidirectional RMSNorm * SiLU(o_gate) merge fwd",
-        py::arg("q_h"),
+        py::arg("q_h_inout"),
         py::arg("k_h"),
         py::arg("G_log2_h"),
         py::arg("S_list"),
         py::arg("R_list"),
-        py::arg("proj"),
+        py::arg("o_gate_inout"),
         py::arg("o_norm_weight"),
         py::arg("perm_scan"),
         py::arg("inv_perm_fwd"),
@@ -437,37 +314,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("bidir_merge_scale") = 0.5,
         py::arg("is_training") = true,
         py::arg("has_perm") = true,
-        py::arg("bidirectional") = false
-    );
-
-    m.def(
-        "vision_output_combine_bwd",
-        &vision_binding_detail::vision_output_combine_bwd_bind,
-        "Fused raster RMSNorm * SiLU(o_gate) merge + SM75 MMA output combine bwd",
-        py::arg("grad_out_tok"),
-        py::arg("O_raw"),
-        py::arg("o_rstd"),
-        py::arg("proj"),
-        py::arg("o_norm_weight"),
-        py::arg("q_h"),
-        py::arg("k_h"),
-        py::arg("G_log2_h"),
-        py::arg("S_list"),
-        py::arg("R_list"),
-        py::arg("perm_scan"),
-        py::arg("inv_perm_fwd"),
-        py::arg("inv_perm_rev") = py::none(),
-        py::arg("cu_seq_lens_scan"),
-        py::arg("d_proj_inout"),
-        py::arg("total_L"),
-        py::arg("num_q_heads"),
-        py::arg("num_kv_heads"),
-        py::arg("d_k") = 64,
-        py::arg("d_v") = 64,
-        py::arg("chunk_size") = 64,
-        py::arg("bidir_merge_scale") = 0.5,
-        py::arg("has_perm") = true,
-        py::arg("bidirectional") = false
+        py::arg("bidirectional") = false,
+        py::arg("inplace_ogate") = false,
+        py::arg("inplace_q_to_oraw") = false
     );
 
     m.def(

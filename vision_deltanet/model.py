@@ -606,7 +606,6 @@ class VisionDeltaBlock(nn.Module):
         bidir: bool,
         scan_cache: Optional[VisionScanCache],
         static_key: Optional[tuple],
-        kernel_impl: str,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         if x_packed.dtype != torch.float16:
             x_packed = x_packed.to(torch.float16)
@@ -641,7 +640,6 @@ class VisionDeltaBlock(nn.Module):
             bidir_merge_scale=self.bidir_merge_scale,
             scan_cache=scan_cache,
             static_shape_key=static_key,
-            impl=kernel_impl,
         )
 
     def forward(
@@ -653,7 +651,6 @@ class VisionDeltaBlock(nn.Module):
         bidirectional: Optional[bool] = None,
         scan_cache: Optional[VisionScanCache] = None,
         use_kernel: bool = True,
-        kernel_impl: str = "auto",
         return_states: bool = False,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         mode = self.scan_mode if scan_mode is None else parse_scan_mode(scan_mode)
@@ -676,7 +673,7 @@ class VisionDeltaBlock(nn.Module):
 
         if use_kernel:
             y_packed, final_states = self._forward_kernel(
-                x_packed, cu, hw, mode, bidir, scan_cache, static_key, kernel_impl
+                x_packed, cu, hw, mode, bidir, scan_cache, static_key
             )
         else:
             y_packed, final_states = self._forward_ref(x_packed, cu, hw, mode, bidir)
@@ -747,7 +744,6 @@ class VisionDeltaNetStack(nn.Module):
         cu_seqlens: Optional[torch.Tensor] = None,
         grid_hw: Optional[torch.Tensor] = None,
         use_kernel: bool = True,
-        kernel_impl: str = "auto",
     ) -> torch.Tensor:
         out = x
         for block in self.blocks:
@@ -757,6 +753,5 @@ class VisionDeltaNetStack(nn.Module):
                 grid_hw=grid_hw,
                 scan_cache=self.scan_cache,
                 use_kernel=use_kernel,
-                kernel_impl=kernel_impl,
             )
         return out

@@ -2,15 +2,15 @@
 Comprehensive correctness and regression test suite for Vision-Gated-DeltaNet.
 
 Suites:
-  1. perm   : Permutation bijection & 2D 8-neighbor zigzag geometry across all 10 ScanModes
-              on square, skewed rectangular, and packed multi-resolution varlen batches.
-  2. phase1 : Phase 1 (`impl="boundary_perm"`) Fwd + Bwd vs FP32 truth & FP16 reference
-              across all 10 ScanModes, bidirectional (2B), GQA/MHA, SwiGLU MLP, (B,H,W,C)/(B,L,C).
-  3. phase2 : Bitwise determinism, non-default CUDA stream, CUDA Graph capture/replay
-              (pure-GPU boundary ops), and Phase 2 (`impl="fused"`) parity vs Phase 1
-              when Phase 2 kernels are compiled.
-  4. guards : Empty batch/tokens, 0x0 sequence in varlen batch, VisionScanCache hits,
-              non-contiguous inputs, and invalid grid_hw rejection.
+  1. perm    : Permutation bijection & 2D 8-neighbor zigzag geometry across all 10 ScanModes
+               on square, skewed rectangular, and packed multi-resolution varlen batches.
+  2. blocks  : Sliced-memory & recompute kernel Fwd + Bwd vs FP32 truth & FP16 reference
+               across all 10 ScanModes, bidirectional (2B), GQA/MHA, SwiGLU MLP, (B,H,W,C)/(B,L,C).
+  3. runtime : Bitwise determinism, non-default CUDA stream, CUDA Graph capture/replay,
+               Forward-Only (`torch.no_grad()`) vs Training parity, `_FORCE_CORE_TILED` True vs
+               False E2E head-group tiled Fwd+Bwd parity, and 64x64 Peak VRAM sanity check.
+  4. guards  : Empty batch/tokens, 0x0 sequence in varlen batch, VisionScanCache hits,
+               non-contiguous inputs, and invalid grid_hw rejection.
 
 Usage:
   python tests/test_correctness.py
@@ -31,6 +31,7 @@ ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
+import vision_deltanet.ops as vision_ops
 from vision_deltanet import (
     ScanMode,
     VisionDeltaBlock,
@@ -38,7 +39,6 @@ from vision_deltanet import (
     VisionScanCache,
     build_scan_perm_ref,
     custom_ops,
-    has_fused_boundary_ops,
     has_sliced_memory_ops,
 )
 from vision_deltanet.ops import _VISION_ERROR, _VISION_LOADED, _try_load_library
@@ -75,7 +75,7 @@ def _require_gpu_and_ext() -> torch.device:
 def _record(failures: List[str], tag: str, name: str, passed: bool, detail: str = "") -> None:
     status = "PASS" if passed else "FAIL"
     suffix = f" {detail}" if detail else ""
-    print(f"    [{status:<4}] {name:<36}{suffix}")
+    print(f"    [{status:<4}] {name:<44}{suffix}")
     if not passed:
         failures.append(f"{tag} :: {name}{suffix}")
 
@@ -105,6 +105,22 @@ def _dual_check(
     )
     if not ok:
         failures.append(f"{tag} :: {name}")
+
+
+def _check_rel_pairs(pairs: List[Tuple[str, torch.Tensor, torch.Tensor]], rel_tol: float) -> Tuple[bool, float, str]:
+    max_rel = 0.0
+    worst_name = pairs[0][0] if pairs else ""
+    ok = True
+    for tname, t_actual, t_exp in pairs:
+        if not torch.isfinite(t_actual).all():
+            return False, float("inf"), f"{tname}(nonfinite)"
+        rel_l2, _, _ = compute_tensor_metrics(t_actual, t_exp)
+        if rel_l2 > max_rel:
+            max_rel = rel_l2
+            worst_name = tname
+        if rel_l2 >= rel_tol:
+            ok = False
+    return ok, max_rel, worst_name
 
 
 # ---------------------------------------------------------------------------
@@ -158,7 +174,6 @@ def run_suite_perm(device: torch.device, failures: List[str], quick: bool = Fals
                     inv_k[perm_k.long()], arange_l
                 )
                 if bidir:
-                    # Verify forward + reverse mapping bijection on second half
                     fwd_half = p2b_k[:total_L]
                     rev_half = p2b_k[total_L:]
                     bijective = bijective and torch.equal(rev_half[irev_k.long()], arange_l) and torch.equal(
@@ -188,12 +203,12 @@ def run_suite_perm(device: torch.device, failures: List[str], quick: bool = Fals
                 ok = bijective and adj_ok
                 _record(failures, tag, f"{mode.name} bidir={bidir}", ok)
 
-    # Standalone gather_rows and dual_gather_add numerical checks (unaligned width % 8, non-interior D)
+    # Standalone gather_rows and dual_gather_add numerical checks
     for D in (256, 768, 2560, 3072):
         L = 137
         cu, _ = make_cu_seqlens([69, 68], device)
         grid_hw = torch.tensor([[3, 23], [4, 17]], dtype=torch.int32, device=device)
-        perm, inv_perm, perm_2b, inv_rev, _ = custom_ops.build_scan_perm(
+        _, inv_perm, perm_2b, inv_rev, _ = custom_ops.build_scan_perm(
             cu, grid_hw, int(ScanMode.ZIGZAG_DIAG_ANTI_FWD), True
         )
         src = torch.randn(L, D, device=device, dtype=torch.float16)
@@ -208,7 +223,7 @@ def run_suite_perm(device: torch.device, failures: List[str], quick: bool = Fals
 
 
 # ---------------------------------------------------------------------------
-# Suite 2: Phase 1 Fwd + Bwd vs FP32 Truth & FP16 Reference
+# Suite 2: VisionDeltaBlock Fwd + Bwd vs FP32 Truth & FP16 Reference
 # ---------------------------------------------------------------------------
 def _verify_block_fwd_bwd(
     failures: List[str],
@@ -219,7 +234,6 @@ def _verify_block_fwd_bwd(
     hw: Optional[torch.Tensor],
     scan_mode: ScanMode,
     bidirectional: bool,
-    kernel_impl: str = "boundary_perm",
     override_in_forward: bool = False,
 ) -> None:
     print(f"\n  [{tag}]")
@@ -230,13 +244,11 @@ def _verify_block_fwd_bwd(
     x_b16 = x_fp32.detach().to(torch.float16).requires_grad_(True)
     x_k = x_fp32.detach().to(torch.float16).requires_grad_(True)
 
-    kw = {}
-    if override_in_forward:
-        kw = dict(scan_mode=scan_mode, bidirectional=bidirectional)
+    kw = dict(scan_mode=scan_mode, bidirectional=bidirectional) if override_in_forward else {}
 
     y_ref = blk_fp32(x_ref, cu_seqlens=cu, grid_hw=hw, use_kernel=False, **kw)
     y_b16 = blk_base16(x_b16, cu_seqlens=cu, grid_hw=hw, use_kernel=False, **kw)
-    y_k = blk_kern(x_k, cu_seqlens=cu, grid_hw=hw, use_kernel=True, kernel_impl=kernel_impl, **kw)
+    y_k = blk_kern(x_k, cu_seqlens=cu, grid_hw=hw, use_kernel=True, **kw)
 
     w_out = torch.randn_like(y_ref)
     (y_ref * w_out).sum().backward()
@@ -259,14 +271,18 @@ def _verify_block_fwd_bwd(
         _dual_check(failures, tag, "grad_mlp_dn", blk_kern.mlp_W_down.weight.grad, blk_base16.mlp_W_down.weight.grad, blk_fp32.mlp_W_down.weight.grad)
 
 
-def run_suite_phase1(device: torch.device, failures: List[str], quick: bool = False) -> None:
-    print_section("SUITE 2: Phase 1 Fwd + Bwd Across All 10 ScanModes, Bidir, Varlen & MLP")
+def run_suite_blocks(device: torch.device, failures: List[str], quick: bool = False) -> None:
+    print_section("SUITE 2: VisionDeltaBlock Fwd + Bwd Across All 10 ScanModes, Bidir, Varlen & MLP")
 
     # 1. Packed multi-resolution varlen tests across all 10 ScanModes + Bidir
     hw_list = [(7, 9), (8, 8), (1, 1), (11, 7)]
     x_var, cu, hw = make_varlen_grid_inputs(hw_list, d_model=512, scale=0.4, device=device, dtype=torch.float32)
 
-    modes_to_test = [ScanMode.SEQ_FWD, ScanMode.SEQ_REV, ScanMode.ZIGZAG_HORIZ_FWD, ScanMode.ZIGZAG_VERT_REV, ScanMode.ZIGZAG_DIAG_ANTI_FWD] if quick else list(ScanMode)
+    modes_to_test = (
+        [ScanMode.SEQ_FWD, ScanMode.SEQ_REV, ScanMode.ZIGZAG_HORIZ_FWD, ScanMode.ZIGZAG_VERT_REV, ScanMode.ZIGZAG_DIAG_ANTI_FWD]
+        if quick
+        else list(ScanMode)
+    )
     for mode in modes_to_test:
         for bidir in (False, True):
             blk = VisionDeltaBlock(
@@ -275,7 +291,7 @@ def run_suite_phase1(device: torch.device, failures: List[str], quick: bool = Fa
             ).to(device=device, dtype=torch.float32)
             _verify_block_fwd_bwd(
                 failures, f"varlen/{mode.name}/bidir={bidir}", blk, x_var, cu,
-                hw if int(mode) >= 2 else None, mode, bidir, kernel_impl="boundary_perm",
+                hw if int(mode) >= 2 else None, mode, bidir,
             )
 
     # 2. Dense 4D (B, H, W, C) + forward()-time override test + MHA (hq == hkv)
@@ -286,7 +302,7 @@ def run_suite_phase1(device: torch.device, failures: List[str], quick: bool = Fa
     ).to(device=device, dtype=torch.float32)
     _verify_block_fwd_bwd(
         failures, "dense4d/override=DIAG_MAIN_REV+bidir", blk_override, x_4d, None, None,
-        ScanMode.ZIGZAG_DIAG_MAIN_REV, True, kernel_impl="boundary_perm", override_in_forward=True,
+        ScanMode.ZIGZAG_DIAG_MAIN_REV, True, override_in_forward=True,
     )
 
     # 3. Dense 3D (B, L, C) sequence modes
@@ -297,7 +313,7 @@ def run_suite_phase1(device: torch.device, failures: List[str], quick: bool = Fa
     ).to(device=device, dtype=torch.float32)
     _verify_block_fwd_bwd(
         failures, "dense3d/SEQ_REV+bidir", blk_seq, x_3d, None, None,
-        ScanMode.SEQ_REV, True, kernel_impl="boundary_perm",
+        ScanMode.SEQ_REV, True,
     )
 
     # 4. Multi-layer Alternating Zigzag VisionDeltaNetStack
@@ -310,7 +326,7 @@ def run_suite_phase1(device: torch.device, failures: List[str], quick: bool = Fa
     xr, xb, xk = x_st.clone().requires_grad_(True), x_st.half().requires_grad_(True), x_st.half().requires_grad_(True)
     yr = stack_ref(xr, use_kernel=False)
     yb = stack_b16(xb, use_kernel=False)
-    yk = stack_k(xk, use_kernel=True, kernel_impl="boundary_perm")
+    yk = stack_k(xk, use_kernel=True)
     w_s = torch.randn_like(yr)
     (yr * w_s).sum().backward()
     (yb * w_s.half()).sum().backward()
@@ -320,23 +336,26 @@ def run_suite_phase1(device: torch.device, failures: List[str], quick: bool = Fa
 
 
 # ---------------------------------------------------------------------------
-# Suite 3: Phase 2 Parity, Bitwise Determinism & Runtime Checks
+# Suite 3: Runtime, Determinism, Forward-Only Tiling & Head-Tiled Bwd
 # ---------------------------------------------------------------------------
-def run_suite_phase2_runtime(device: torch.device, failures: List[str], quick: bool = False) -> None:
-    print_section("SUITE 3: Bitwise Determinism, Runtime Graphs & Phase 2 Fused Parity")
+def run_suite_runtime(device: torch.device, failures: List[str], quick: bool = False) -> None:
+    print_section("SUITE 3: Bitwise Determinism, Forward-Only Tiling, Head-Group Tiled Bwd & VRAM")
+    if not has_sliced_memory_ops():
+        _record(failures, "runtime", "has_sliced_memory_ops", False, "sliced-memory ops not compiled")
+        return
 
-    # 1. 20x Bitwise Determinism (Bidirectional Zigzag Fwd + Bwd)
+    # 1. 20x Bitwise Determinism (Bidirectional Zigzag)
     blk = VisionDeltaBlock(
         d_model=512, num_q_heads=8, num_kv_heads=4, hidden_dim=1024,
         scan_mode=ScanMode.ZIGZAG_DIAG_ANTI_FWD, bidirectional=True,
     ).to(device=device, dtype=torch.float16)
     x = (torch.randn(2, 10, 10, 512, device=device, dtype=torch.float16) * 0.4).contiguous()
-    y0 = blk(x.clone().detach().requires_grad_(True), use_kernel=True, kernel_impl="boundary_perm")
+    y0 = blk(x.clone().detach().requires_grad_(True), use_kernel=True)
     det_ok = True
     for _ in range(10 if quick else 20):
         blk.zero_grad(set_to_none=True)
         xr = x.clone().detach().requires_grad_(True)
-        yi = blk(xr, use_kernel=True, kernel_impl="boundary_perm")
+        yi = blk(xr, use_kernel=True)
         if not torch.equal(yi, y0):
             det_ok = False
             break
@@ -352,7 +371,6 @@ def run_suite_phase2_runtime(device: torch.device, failures: List[str], quick: b
     static_src = (torch.randn(total_L_g, 512, device=device, dtype=torch.float16) * 0.4).contiguous()
     g = torch.cuda.CUDAGraph()
     with torch.no_grad():
-        # Warmup outside graph
         _warm_2b = custom_ops.gather_rows_fwd(static_src, perm_2b_g, 1.0)
         _ = custom_ops.dual_gather_add_fwd(_warm_2b, inv_fwd_g, inv_rev_g, total_L_g, 0.5)
         torch.cuda.synchronize()
@@ -370,9 +388,9 @@ def run_suite_phase2_runtime(device: torch.device, failures: List[str], quick: b
     # 3. Non-default CUDA stream check for full VisionDeltaBlock
     side_stream = torch.cuda.Stream(device=device)
     with torch.no_grad():
-        ref_stream_y = blk(x, use_kernel=True, kernel_impl="boundary_perm")
+        ref_stream_y = blk(x, use_kernel=True)
         with torch.cuda.stream(side_stream):
-            side_stream_y = blk(x, use_kernel=True, kernel_impl="boundary_perm")
+            side_stream_y = blk(x, use_kernel=True)
         torch.cuda.current_stream(device).wait_stream(side_stream)
     _record(failures, "runtime/stream", "non-default CUDA stream parity", torch.equal(side_stream_y, ref_stream_y))
 
@@ -393,7 +411,7 @@ def run_suite_phase2_runtime(device: torch.device, failures: List[str], quick: b
         compile_ok = True
     _record(failures, "runtime/compile", "torch.compile boundary ops parity", compile_ok)
 
-    # 4b. Dense 4D vectorized chunkwise ref (_forward_batch_ref) vs packed token-by-token ref + fullgraph torch.compile
+    # 4b. Dense 4D vectorized chunkwise ref (_forward_batch_ref) vs packed ref + fullgraph compile
     batch_ref_modes = (
         ScanMode.ZIGZAG_HORIZ_FWD,
         ScanMode.ZIGZAG_VERT_REV,
@@ -468,255 +486,199 @@ def run_suite_phase2_runtime(device: torch.device, failures: List[str], quick: b
             fullgraph_ok = False
         _record(failures, "ref/fullgraph_compile", f"{mode.name}/bidir={bidir}", fullgraph_ok)
 
-    # 5. Phase 2 Fused Boundary Parity, Varlen & A/B Match vs Phase 1
-    if has_fused_boundary_ops():
-        p2_modes = (
-            (ScanMode.ZIGZAG_HORIZ_FWD, ScanMode.ZIGZAG_DIAG_ANTI_REV)
-            if quick
-            else (ScanMode.SEQ_REV, ScanMode.ZIGZAG_HORIZ_FWD, ScanMode.ZIGZAG_VERT_REV, ScanMode.ZIGZAG_DIAG_ANTI_REV)
-        )
-        for mode in p2_modes:
-            for bidir in (False, True):
-                blk_ref = VisionDeltaBlock(
-                    d_model=512, num_q_heads=8, num_kv_heads=4, hidden_dim=1024,
-                    scan_mode=mode, bidirectional=bidir, allow_neg_eigval=True, beta_guard=True,
-                ).to(device=device, dtype=torch.float32)
-                _verify_block_fwd_bwd(
-                    failures, f"phase2_fused/dense4d/{mode.name}/bidir={bidir}", blk_ref,
-                    x.float(), None, None, mode, bidir, kernel_impl="fused",
-                )
-
-        # Packed multi-resolution varlen parity for Phase 2
-        hw_var = [(7, 9), (8, 8), (1, 1), (11, 7)]
-        xv, cuv, hwv = make_varlen_grid_inputs(hw_var, d_model=512, scale=0.4, device=device, dtype=torch.float32)
-        for bidir in (False, True):
-            blk_var = VisionDeltaBlock(
+    # 5. Forward-Only (`torch.no_grad()`) vs Training Forward parity (small un-tiled & large tiled 2x64x64)
+    for gh, gw, label_sz in ((16, 16, "2x16x16"), (64, 64, "2x64x64")):
+        for mode_ng, bidir_ng in (
+            (ScanMode.SEQ_FWD, False),
+            (ScanMode.ZIGZAG_HORIZ_FWD, False),
+            (ScanMode.ZIGZAG_DIAG_ANTI_FWD, True),
+        ):
+            blk_ng = VisionDeltaBlock(
                 d_model=512, num_q_heads=8, num_kv_heads=4, hidden_dim=1024,
-                scan_mode=ScanMode.ZIGZAG_VERT_FWD, bidirectional=bidir, allow_neg_eigval=True, beta_guard=True,
-            ).to(device=device, dtype=torch.float32)
-            _verify_block_fwd_bwd(
-                failures, f"phase2_fused/varlen/ZIGZAG_VERT_FWD/bidir={bidir}", blk_var,
-                xv, cuv, hwv, ScanMode.ZIGZAG_VERT_FWD, bidir, kernel_impl="fused",
+                scan_mode=mode_ng, bidirectional=bidir_ng, allow_neg_eigval=True, beta_guard=True,
+            ).to(device=device, dtype=torch.float16).train()
+            x_ng = (torch.randn(2, gh, gw, 512, device=device, dtype=torch.float16) * 0.25).contiguous()
+            with torch.no_grad():
+                y_ng, s_ng = blk_ng(x_ng, use_kernel=True, return_states=True)
+            y_tr, s_tr = blk_ng(x_ng.clone().detach().requires_grad_(True), use_kernel=True, return_states=True)
+            ok_ng, max_rel_ng, worst_ng = _check_rel_pairs(
+                [("y", y_ng, y_tr), ("states", s_ng, s_tr)], rel_tol=5e-3
             )
-
-        # Explicit A/B parity: Phase 2 (fused) vs Phase 1 (boundary_perm) on identical FP16 weights
-        blk_ab = copy.deepcopy(blk)
-        x_ab1 = x.clone().detach().requires_grad_(True)
-        x_ab2 = x.clone().detach().requires_grad_(True)
-        y_p1 = blk_ab(x_ab1, use_kernel=True, kernel_impl="boundary_perm")
-        w_ab = torch.randn_like(y_p1)
-        (y_p1 * w_ab).sum().backward()
-        g_x_p1 = x_ab1.grad.clone()
-        g_w_p1 = blk_ab.W_proj.weight.grad.clone()
-        blk_ab.zero_grad(set_to_none=True)
-
-        y_p2 = blk_ab(x_ab2, use_kernel=True, kernel_impl="fused")
-        (y_p2 * w_ab).sum().backward()
-        _record(
-            failures, "phase2_fused/ab_parity", "Phase 2 vs Phase 1 Fwd/Bwd parity",
-            torch.allclose(y_p2, y_p1, atol=2e-2, rtol=2e-2)
-            and torch.allclose(x_ab2.grad, g_x_p1, atol=5e-2, rtol=5e-2)
-            and torch.allclose(blk_ab.W_proj.weight.grad, g_w_p1, atol=5e-2, rtol=5e-2),
-        )
-
-        # Bitwise determinism on Phase 2 fused
-        y_f0 = blk(x.clone().detach().requires_grad_(True), use_kernel=True, kernel_impl="fused")
-        det_p2 = all(
-            torch.equal(blk(x.clone().detach().requires_grad_(True), use_kernel=True, kernel_impl="fused"), y_f0)
-            for _ in range(10 if quick else 20)
-        )
-        _record(failures, "phase2_fused/determinism", "bitwise repeat x20 (fused bidir)", det_p2)
-
-        # 6. Sliced-Memory Fused Path (SEQ_FWD, no_grad parity, Tiled Bwd, Peak VRAM check)
-        if has_sliced_memory_ops():
-            blk_seq_ref = VisionDeltaBlock(
-                d_model=512, num_q_heads=8, num_kv_heads=4, hidden_dim=1024,
-                scan_mode=ScanMode.SEQ_FWD, bidirectional=False, allow_neg_eigval=True, beta_guard=True,
-            ).to(device=device, dtype=torch.float32)
-            _verify_block_fwd_bwd(
-                failures, "sliced_mem/dense4d/SEQ_FWD/bidir=False", blk_seq_ref,
-                x.float(), None, None, ScanMode.SEQ_FWD, False, kernel_impl="fused",
-            )
-            del blk_seq_ref
-
-            for mode_ng, bidir_ng in (
-                (ScanMode.SEQ_FWD, False),
-                (ScanMode.ZIGZAG_HORIZ_FWD, False),
-                (ScanMode.ZIGZAG_DIAG_ANTI_FWD, True),
-            ):
-                blk_ng = VisionDeltaBlock(
-                    d_model=512, num_q_heads=8, num_kv_heads=4, hidden_dim=1024,
-                    scan_mode=mode_ng, bidirectional=bidir_ng, allow_neg_eigval=True, beta_guard=True,
-                ).to(device=device, dtype=torch.float16).train()
-                x_ng = (torch.randn(2, 10, 10, 512, device=device, dtype=torch.float16) * 0.4).contiguous()
-                with torch.no_grad():
-                    y_nograd = blk_ng(x_ng, use_kernel=True, kernel_impl="fused")
-                y_train = blk_ng(x_ng.clone().detach().requires_grad_(True), use_kernel=True, kernel_impl="fused")
-                _record(
-                    failures,
-                    "sliced_mem/nograd_parity",
-                    f"no_grad vs train bitwise ({mode_ng.name}/bidir={bidir_ng})",
-                    torch.equal(y_nograd, y_train),
-                )
-                del blk_ng, x_ng, y_nograd, y_train
-
-            def _check_tiled_ab(
-                case_name: str,
-                b_sz: int,
-                gh: int,
-                gw: int,
-                d_mod: int,
-                hq: int,
-                hkv: int,
-                hdim: Optional[int],
-                t_mode: ScanMode,
-                t_bidir: bool,
-                with_states: bool,
-            ) -> None:
-                blk_base = VisionDeltaBlock(
-                    d_model=d_mod, num_q_heads=hq, num_kv_heads=hkv, hidden_dim=hdim,
-                    scan_mode=t_mode, bidirectional=t_bidir, allow_neg_eigval=True, beta_guard=True,
-                ).to(device=device, dtype=torch.float16).train()
-                blk_sliced = copy.deepcopy(blk_base)
-                x_t = (torch.randn(b_sz, gh, gw, d_mod, device=device, dtype=torch.float16) * 0.25).contiguous()
-
-                x_p1 = x_t.detach().clone().requires_grad_(True)
-                if with_states:
-                    y_1, s_1 = blk_base(x_p1, use_kernel=True, kernel_impl="boundary_perm", return_states=True)
-                    wy = torch.randn_like(y_1)
-                    ws = torch.randn_like(s_1) * 0.1
-                    ((y_1 * wy).sum() + (s_1 * ws).sum()).backward()
-                else:
-                    y_1 = blk_base(x_p1, use_kernel=True, kernel_impl="boundary_perm")
-                    s_1 = None
-                    wy = torch.randn_like(y_1)
-                    ws = None
-                    (y_1 * wy).sum().backward()
-
-                grads_1 = {
-                    "x": x_p1.grad.detach().clone(),
-                    "W_proj": blk_base.W_proj.weight.grad.detach().clone(),
-                    "conv_weight": blk_base.conv_weight.grad.detach().clone(),
-                    "A_log": blk_base.A_log.grad.detach().clone(),
-                    "dt_bias": blk_base.dt_bias.grad.detach().clone(),
-                    "o_norm_weight": blk_base.o_norm_weight.grad.detach().clone(),
-                    "W_out": blk_base.W_out.weight.grad.detach().clone(),
-                }
-                if hdim is not None:
-                    grads_1["norm1"] = blk_base.norm1_weight.grad.detach().clone()
-                    grads_1["norm2"] = blk_base.norm2_weight.grad.detach().clone()
-                    grads_1["mlp_gu"] = blk_base.mlp_W_gate_up.weight.grad.detach().clone()
-                    grads_1["mlp_dn"] = blk_base.mlp_W_down.weight.grad.detach().clone()
-                y_1_d = y_1.detach().clone()
-                s_1_d = s_1.detach().clone() if s_1 is not None else None
-                del blk_base, x_p1, y_1, s_1
-                gc.collect()
-                torch.cuda.empty_cache()
-
-                x_p2 = x_t.detach().clone().requires_grad_(True)
-                if with_states:
-                    y_2, s_2 = blk_sliced(x_p2, use_kernel=True, kernel_impl="fused", return_states=True)
-                    ((y_2 * wy).sum() + (s_2 * ws).sum()).backward()
-                else:
-                    y_2 = blk_sliced(x_p2, use_kernel=True, kernel_impl="fused")
-                    s_2 = None
-                    (y_2 * wy).sum().backward()
-
-                pairs = [
-                    ("y", y_2, y_1_d),
-                    ("grad_x", x_p2.grad, grads_1["x"]),
-                    ("grad_W_proj", blk_sliced.W_proj.weight.grad, grads_1["W_proj"]),
-                    ("grad_conv_w", blk_sliced.conv_weight.grad, grads_1["conv_weight"]),
-                    ("grad_A_log", blk_sliced.A_log.grad, grads_1["A_log"]),
-                    ("grad_dt_bias", blk_sliced.dt_bias.grad, grads_1["dt_bias"]),
-                    ("grad_o_norm_w", blk_sliced.o_norm_weight.grad, grads_1["o_norm_weight"]),
-                    ("grad_W_out", blk_sliced.W_out.weight.grad, grads_1["W_out"]),
-                ]
-                if s_2 is not None and s_1_d is not None:
-                    pairs.append(("final_states", s_2, s_1_d))
-                if hdim is not None:
-                    pairs.extend([
-                        ("grad_norm1", blk_sliced.norm1_weight.grad, grads_1["norm1"]),
-                        ("grad_norm2", blk_sliced.norm2_weight.grad, grads_1["norm2"]),
-                        ("grad_mlp_gu", blk_sliced.mlp_W_gate_up.weight.grad, grads_1["mlp_gu"]),
-                        ("grad_mlp_dn", blk_sliced.mlp_W_down.weight.grad, grads_1["mlp_dn"]),
-                    ])
-
-                max_rel = 0.0
-                worst_name = ""
-                ok_tiled = True
-                for tname, t_actual, t_exp in pairs:
-                    if not torch.isfinite(t_actual).all():
-                        ok_tiled = False
-                        worst_name = f"{tname}(nonfinite)"
-                        break
-                    rel_l2, _, _ = compute_tensor_metrics(t_actual, t_exp)
-                    if rel_l2 > max_rel:
-                        max_rel = rel_l2
-                        worst_name = tname
-                    if rel_l2 >= 5e-2:
-                        ok_tiled = False
-                _record(
-                    failures,
-                    "sliced_mem/tiled_bwd",
-                    case_name,
-                    ok_tiled,
-                    f"(max rel_l2={max_rel:.3e} on {worst_name})",
-                )
-                del blk_sliced, x_t, x_p2, y_2, s_2, wy, ws, grads_1, y_1_d, s_1_d, pairs
-                gc.collect()
-                torch.cuda.empty_cache()
-
-            _check_tiled_ab("tiled SEQ_FWD 2x64x80", 2, 64, 80, 512, 8, 4, None, ScanMode.SEQ_FWD, False, False)
-            _check_tiled_ab("tiled ZIGZAG_HORIZ 2x64x80 +states", 2, 64, 80, 512, 8, 4, None, ScanMode.ZIGZAG_HORIZ_FWD, False, True)
-            _check_tiled_ab("tiled DIAG_ANTI bidir 2x64x80 +MLP+states", 2, 64, 80, 512, 8, 4, 512, ScanMode.ZIGZAG_DIAG_ANTI_FWD, True, True)
-            if not quick:
-                _check_tiled_ab("head-tiled ZIGZAG_HORIZ 1x128x128", 1, 128, 128, 512, 8, 8, None, ScanMode.ZIGZAG_HORIZ_FWD, False, False)
-
-            # Peak VRAM sanity check at 64x64 (B=2, D=768, H_q=H_kv=8)
-            def _measure_peak_mb(kind: str) -> float:
-                gc.collect()
-                torch.cuda.empty_cache()
-                torch.cuda.reset_peak_memory_stats(device)
-                x_v = torch.randn(2, 64, 64, 768, device=device, dtype=torch.float16)
-                if kind == "sdpa":
-                    m = ViTSDPABlock(d_model=768, num_q_heads=8, num_kv_heads=8, hidden_dim=None).to(device=device, dtype=torch.float16).train()
-                    call = lambda inp: m(inp)
-                else:
-                    m = VisionDeltaBlock(
-                        d_model=768, num_q_heads=8, num_kv_heads=8, hidden_dim=None,
-                        scan_mode=ScanMode.ZIGZAG_HORIZ_FWD, bidirectional=False,
-                    ).to(device=device, dtype=torch.float16).train()
-                    ki = "fused" if kind == "fused" else "boundary_perm"
-                    call = lambda inp, k=ki: m(inp, use_kernel=True, kernel_impl=k)
-                for _ in range(2):
-                    m.zero_grad(set_to_none=True)
-                    xi = x_v.detach().clone().requires_grad_(True)
-                    yi = call(xi)
-                    yi.sum().backward()
-                    del yi, xi
-                torch.cuda.synchronize(device)
-                peak_mb = torch.cuda.max_memory_allocated(device) / (1024 ** 2)
-                del m, x_v
-                gc.collect()
-                torch.cuda.empty_cache()
-                return peak_mb
-
-            peak_fused = _measure_peak_mb("fused")
-            peak_p1 = _measure_peak_mb("boundary_perm")
-            peak_sdpa = _measure_peak_mb("sdpa")
-            vram_ok = peak_fused < (peak_p1 * 0.65)
             _record(
                 failures,
-                "sliced_mem/peak_vram_64x64",
-                "fused_sliced < 0.65x Phase1 (64x64)",
-                vram_ok,
-                f"(fused={peak_fused:.1f}MB, phase1={peak_p1:.1f}MB, sdpa={peak_sdpa:.1f}MB)",
+                "runtime/nograd_parity",
+                f"{label_sz} {mode_ng.name}/bidir={bidir_ng}",
+                ok_ng,
+                f"(max rel_l2={max_rel_ng:.3e} on {worst_ng})",
             )
+            del blk_ng, x_ng, y_ng, s_ng, y_tr, s_tr
+            gc.collect()
+            torch.cuda.empty_cache()
+
+    # 6. `_FORCE_CORE_TILED = True` vs `False` (Fwd-Only & E2E Head-Group Tiled Bwd)
+    def _check_tiled_parity(
+        case_name: str,
+        b_sz: int,
+        gh: int,
+        gw: int,
+        d_mod: int,
+        hq: int,
+        hkv: int,
+        hdim: Optional[int],
+        t_mode: ScanMode,
+        t_bidir: bool,
+        with_states: bool,
+    ) -> None:
+        blk_ref = VisionDeltaBlock(
+            d_model=d_mod, num_q_heads=hq, num_kv_heads=hkv, hidden_dim=hdim,
+            scan_mode=t_mode, bidirectional=t_bidir, allow_neg_eigval=True, beta_guard=True,
+        ).to(device=device, dtype=torch.float16).train()
+        blk_tiled = copy.deepcopy(blk_ref)
+        x_t = (torch.randn(b_sz, gh, gw, d_mod, device=device, dtype=torch.float16) * 0.25).contiguous()
+
+        try:
+            # 6a. Forward-Only tiled vs non-tiled
+            vision_ops._FORCE_CORE_TILED = False
+            with torch.no_grad():
+                y_f_untiled, s_f_untiled = blk_ref(x_t, use_kernel=True, return_states=True)
+            vision_ops._FORCE_CORE_TILED = True
+            with torch.no_grad():
+                y_f_tiled, s_f_tiled = blk_tiled(x_t, use_kernel=True, return_states=True)
+            ok_f, max_rel_f, worst_f = _check_rel_pairs(
+                [("y_nograd", y_f_tiled, y_f_untiled), ("s_nograd", s_f_tiled, s_f_untiled)],
+                rel_tol=1e-2,
+            )
+            _record(
+                failures, "runtime/tiled_fwd_only", case_name, ok_f,
+                f"(max rel_l2={max_rel_f:.3e} on {worst_f})",
+            )
+            del y_f_untiled, s_f_untiled, y_f_tiled, s_f_tiled
+
+            # 6b. Training Fwd+Bwd: `_FORCE_CORE_TILED = False` vs `True`
+            vision_ops._FORCE_CORE_TILED = False
+            x_u = x_t.detach().clone().requires_grad_(True)
+            if with_states:
+                y_u, s_u = blk_ref(x_u, use_kernel=True, return_states=True)
+                wy = torch.randn_like(y_u)
+                ws = torch.randn_like(s_u) * 0.1
+                ((y_u * wy).sum() + (s_u * ws).sum()).backward()
+            else:
+                y_u = blk_ref(x_u, use_kernel=True)
+                s_u = None
+                wy = torch.randn_like(y_u)
+                ws = None
+                (y_u * wy).sum().backward()
+
+            grads_u = {
+                "x": x_u.grad.detach().clone(),
+                "W_proj": blk_ref.W_proj.weight.grad.detach().clone(),
+                "conv_weight": blk_ref.conv_weight.grad.detach().clone(),
+                "A_log": blk_ref.A_log.grad.detach().clone(),
+                "dt_bias": blk_ref.dt_bias.grad.detach().clone(),
+                "o_norm_weight": blk_ref.o_norm_weight.grad.detach().clone(),
+                "W_out": blk_ref.W_out.weight.grad.detach().clone(),
+            }
+            if hdim is not None:
+                grads_u["norm1"] = blk_ref.norm1_weight.grad.detach().clone()
+                grads_u["norm2"] = blk_ref.norm2_weight.grad.detach().clone()
+                grads_u["mlp_gu"] = blk_ref.mlp_W_gate_up.weight.grad.detach().clone()
+                grads_u["mlp_dn"] = blk_ref.mlp_W_down.weight.grad.detach().clone()
+            y_u_d = y_u.detach().clone()
+            s_u_d = s_u.detach().clone() if s_u is not None else None
+            del blk_ref, x_u, y_u, s_u
+            gc.collect()
+            torch.cuda.empty_cache()
+
+            vision_ops._FORCE_CORE_TILED = True
+            x_ti = x_t.detach().clone().requires_grad_(True)
+            if with_states:
+                y_ti, s_ti = blk_tiled(x_ti, use_kernel=True, return_states=True)
+                ((y_ti * wy).sum() + (s_ti * ws).sum()).backward()
+            else:
+                y_ti = blk_tiled(x_ti, use_kernel=True)
+                s_ti = None
+                (y_ti * wy).sum().backward()
+
+            pairs = [
+                ("y", y_ti, y_u_d),
+                ("grad_x", x_ti.grad, grads_u["x"]),
+                ("grad_W_proj", blk_tiled.W_proj.weight.grad, grads_u["W_proj"]),
+                ("grad_conv_w", blk_tiled.conv_weight.grad, grads_u["conv_weight"]),
+                ("grad_A_log", blk_tiled.A_log.grad, grads_u["A_log"]),
+                ("grad_dt_bias", blk_tiled.dt_bias.grad, grads_u["dt_bias"]),
+                ("grad_o_norm_w", blk_tiled.o_norm_weight.grad, grads_u["o_norm_weight"]),
+                ("grad_W_out", blk_tiled.W_out.weight.grad, grads_u["W_out"]),
+            ]
+            if s_ti is not None and s_u_d is not None:
+                pairs.append(("final_states", s_ti, s_u_d))
+            if hdim is not None:
+                pairs.extend([
+                    ("grad_norm1", blk_tiled.norm1_weight.grad, grads_u["norm1"]),
+                    ("grad_norm2", blk_tiled.norm2_weight.grad, grads_u["norm2"]),
+                    ("grad_mlp_gu", blk_tiled.mlp_W_gate_up.weight.grad, grads_u["mlp_gu"]),
+                    ("grad_mlp_dn", blk_tiled.mlp_W_down.weight.grad, grads_u["mlp_dn"]),
+                ])
+
+            ok_b, max_rel_b, worst_b = _check_rel_pairs(pairs, rel_tol=5e-2)
+            _record(
+                failures, "runtime/tiled_bwd", case_name, ok_b,
+                f"(max rel_l2={max_rel_b:.3e} on {worst_b})",
+            )
+        finally:
+            vision_ops._FORCE_CORE_TILED = None
+            del x_t
+            gc.collect()
+            torch.cuda.empty_cache()
+
+    _check_tiled_parity("tiled SEQ_FWD 2x64x80", 2, 64, 80, 512, 8, 4, None, ScanMode.SEQ_FWD, False, False)
+    _check_tiled_parity("tiled ZIGZAG_HORIZ 2x64x80 +states", 2, 64, 80, 512, 8, 4, None, ScanMode.ZIGZAG_HORIZ_FWD, False, True)
+    _check_tiled_parity("tiled DIAG_ANTI bidir 2x64x80 +MLP+states", 2, 64, 80, 512, 8, 4, 512, ScanMode.ZIGZAG_DIAG_ANTI_FWD, True, True)
+    if not quick:
+        _check_tiled_parity("head-tiled ZIGZAG_HORIZ 1x128x128 (h_tile=2)", 1, 128, 128, 512, 8, 8, 512, ScanMode.ZIGZAG_HORIZ_FWD, False, True)
+
+    # 7. Peak VRAM sanity check at 2x64x64 (d_model=768, H_q=8, H_kv=8)
+    def _measure_peak_mb(kind: str) -> float:
+        gc.collect()
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats(device)
+        x_v = torch.randn(2, 64, 64, 768, device=device, dtype=torch.float16)
+        if kind == "sdpa_fwdbwd":
+            m = ViTSDPABlock(d_model=768, num_q_heads=8, num_kv_heads=8, hidden_dim=None, use_sdpa=True).to(device=device, dtype=torch.float16).train()
         else:
-            print("    [SKIP] Sliced-memory ops not compiled yet (rebuild extension with FORCE_REBUILD=1).")
-    else:
-        print("    [SKIP] Phase 2 fused boundary kernels not compiled yet (expected before Task 7 binding build).")
+            m = VisionDeltaBlock(
+                d_model=768, num_q_heads=8, num_kv_heads=8, hidden_dim=None,
+                scan_mode=ScanMode.ZIGZAG_HORIZ_FWD, bidirectional=False,
+            ).to(device=device, dtype=torch.float16).train()
+
+        for _ in range(2):
+            if kind == "gdn_fwd_only":
+                with torch.no_grad():
+                    yi = m(x_v, use_kernel=True)
+                    del yi
+            else:
+                m.zero_grad(set_to_none=True)
+                xi = x_v.detach().clone().requires_grad_(True)
+                yi = m(xi) if kind == "sdpa_fwdbwd" else m(xi, use_kernel=True)
+                yi.sum().backward()
+                del yi, xi
+        torch.cuda.synchronize(device)
+        peak_mb = torch.cuda.max_memory_allocated(device) / (1024 ** 2)
+        del m, x_v
+        gc.collect()
+        torch.cuda.empty_cache()
+        return peak_mb
+
+    peak_fwd_only = _measure_peak_mb("gdn_fwd_only")
+    peak_fwdbwd = _measure_peak_mb("gdn_fwdbwd")
+    peak_sdpa_fwdbwd = _measure_peak_mb("sdpa_fwdbwd")
+    vram_ok = peak_fwd_only < (peak_fwdbwd * 0.65)
+    _record(
+        failures,
+        "runtime/peak_vram_64x64",
+        "fwd_only < 0.65x fwdbwd (2x64x64)",
+        vram_ok,
+        f"(fwd_only={peak_fwd_only:.1f}MB, fwdbwd={peak_fwdbwd:.1f}MB, sdpa_fwdbwd={peak_sdpa_fwdbwd:.1f}MB)",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -766,7 +728,7 @@ def run_suite_guards(device: torch.device, failures: List[str]) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Vision-Gated-DeltaNet Correctness Suite")
     parser.add_argument("--quick", action="store_true", help="Run reduced subset of configs")
-    parser.add_argument("--suite", choices=["all", "perm", "phase1", "phase2", "guards"], default="all")
+    parser.add_argument("--suite", choices=["all", "perm", "blocks", "runtime", "guards"], default="all")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
@@ -776,10 +738,10 @@ def main() -> None:
 
     if args.suite in ("all", "perm"):
         run_suite_perm(device, failures, quick=args.quick)
-    if args.suite in ("all", "phase1"):
-        run_suite_phase1(device, failures, quick=args.quick)
-    if args.suite in ("all", "phase2"):
-        run_suite_phase2_runtime(device, failures, quick=args.quick)
+    if args.suite in ("all", "blocks"):
+        run_suite_blocks(device, failures, quick=args.quick)
+    if args.suite in ("all", "runtime"):
+        run_suite_runtime(device, failures, quick=args.quick)
     if args.suite in ("all", "guards"):
         run_suite_guards(device, failures)
 

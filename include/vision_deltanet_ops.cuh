@@ -78,121 +78,7 @@ vision_dual_gather_add_bwd(
     double scale = 1.0                           // scalar [double] - Gradient accumulation scale
 );
 
-// 2. Phase 2 Fused Boundary Projection Epilogue (src/vision_proj_conv_prep_fwd.cu, src/vision_proj_conv_prep_bwd.cu)
-
-// Outputs: (q_h, k_h, v_h, b_eff_h, w_h, G_log2_h [FP32], q_inv_norm, k_inv_norm)
-std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>
-vision_proj_conv_prep_fwd(
-    const at::Tensor& proj,                      // (total_L, total_proj_dim) [FP16] - Raster unified projection
-    const at::Tensor& conv_weight,               // (conv_size, D_qkv) [FP16] - Depthwise causal conv weights
-    const at::Tensor& A_log,                     // (num_kv_heads,) [FP32] - Log-decay rate
-    const at::Tensor& dt_bias,                   // (num_kv_heads, d_k) [FP32] - Decay bias
-    const at::Tensor& perm_scan,                 // (N_scan,) [Int32] - Scan-to-raster mapping
-    const at::Tensor& cu_seq_lens_scan,          // (B_scan + 1,) [Int32] - Cumulative lengths of scan sequences
-    int64_t num_q_heads,                         // scalar [int64] - Query heads
-    int64_t num_kv_heads,                        // scalar [int64] - KV heads
-    int64_t d_k = 64,                            // scalar [int64] - Key dimension
-    int64_t d_v = 64,                            // scalar [int64] - Value dimension
-    int64_t conv_size = 4,                       // scalar [int64] - Short conv kernel size
-    int64_t chunk_size = 64,                     // scalar [int64] - Chunk size
-    double scale = 0.125,                        // scalar [double] - Query scale (1 / sqrt(d_k))
-    bool allow_neg_eigval = false,               // scalar [bool] - Scale erase gate by 2
-    bool beta_guard = true,                      // scalar [bool] - Enable beta contrast guard
-    bool is_training = true,                     // scalar [bool] - Save L2 inv norms when true
-    bool has_perm = true                         // scalar [bool] - Gather via perm_scan when true
-);
-
-// Outputs: (d_proj_inout, d_conv_weight, d_A_log, d_dt_bias)
-std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor>
-vision_proj_conv_prep_bwd(
-    const at::Tensor& dq_h,                      // (num_q_heads, N_scan, d_k) [FP16] - Grad q_h
-    const at::Tensor& dk_h,                      // (num_kv_heads, N_scan, d_k) [FP16] - Grad k_h
-    const at::Tensor& dv_h,                      // (num_kv_heads, N_scan, d_v) [FP16] - Grad v_h
-    const at::Tensor& db_h,                      // (num_kv_heads, N_scan, d_k) [FP16] - Grad b_eff_h
-    const at::Tensor& dw_h,                      // (num_kv_heads, N_scan, d_v) [FP16] - Grad w_h
-    const at::Tensor& dG_h,                      // (num_kv_heads, N_scan, d_k) [FP32] - Grad G_ln_h
-    const at::Tensor& proj,                      // (total_L, total_proj_dim) [FP16] - Saved raster projection
-    const at::Tensor& conv_weight,               // (conv_size, D_qkv) [FP16] - Conv weights
-    const at::Tensor& A_log,                     // (num_kv_heads,) [FP32] - Log-decay rate
-    const at::Tensor& dt_bias,                   // (num_kv_heads, d_k) [FP32] - Decay bias
-    const at::Tensor& q_inv_norm,                // (num_q_heads, N_scan) [FP32] - Saved Q inv norm
-    const at::Tensor& k_inv_norm,                // (num_kv_heads, N_scan) [FP32] - Saved K inv norm
-    const at::Tensor& perm_scan,                 // (N_scan,) [Int32] - Scan-to-raster mapping
-    const at::Tensor& inv_perm_fwd,              // (total_L,) [Int32] - Raster-to-scan forward slot
-    const std::optional<at::Tensor>& inv_perm_rev, // (total_L,) [Int32] - Raster-to-scan reverse slot (when bidir)
-    const at::Tensor& cu_seq_lens_scan,          // (B_scan + 1,) [Int32] - Cumulative lengths of scan sequences
-    at::Tensor& d_proj_inout,                    // (total_L, total_proj_dim) [FP16] - Grad projection (in-place)
-    int64_t num_q_heads,                         // scalar [int64] - Query heads
-    int64_t num_kv_heads,                        // scalar [int64] - KV heads
-    int64_t d_k = 64,                            // scalar [int64] - Key dimension
-    int64_t d_v = 64,                            // scalar [int64] - Value dimension
-    int64_t conv_size = 4,                       // scalar [int64] - Short conv kernel size
-    int64_t chunk_size = 64,                     // scalar [int64] - Chunk size
-    double scale = 0.125,                        // scalar [double] - Query scale
-    bool allow_neg_eigval = false,               // scalar [bool] - Scale erase gate by 2
-    bool has_perm = true,                        // scalar [bool] - Use perm mapping when true
-    bool bidirectional = false                   // scalar [bool] - Merge fwd and rev gradients when true
-);
-
-// 3. Phase 2 Fused Output Combine & Dual-Direction Merge (src/vision_output_combine_fwd.cu, src/vision_output_combine_bwd.cu)
-
-// Outputs: (out_tok: (total_L, num_q_heads * d_v) [FP16], O_raw: (num_q_heads, N_scan, d_v) [FP16], o_rstd: (num_q_heads, N_scan) [FP32])
-std::tuple<at::Tensor, at::Tensor, at::Tensor>
-vision_output_combine_fwd(
-    const at::Tensor& q_h,                       // (num_q_heads, N_scan, d_k) [FP16] - Scaled normalized Query
-    const at::Tensor& k_h,                       // (num_kv_heads, N_scan, d_k) [FP16] - Normalized Key
-    const at::Tensor& G_log2_h,                  // (num_kv_heads, N_scan, d_k) [FP32] - Chunk cumsum log2 decay
-    const at::Tensor& S_list,                    // (num_kv_heads, num_chunks_scan, d_v, d_k) [FP32] - Chunk initial states
-    const at::Tensor& R_list,                    // (num_kv_heads, num_chunks_scan, 64, d_v) [FP16] - Residual matrix R
-    const at::Tensor& proj,                      // (total_L, total_proj_dim) [FP16] - Raster unified projection
-    const at::Tensor& o_norm_weight,             // (d_v,) [FP16] - Per-head RMSNorm weight
-    const at::Tensor& perm_scan,                 // (N_scan,) [Int32] - Scan-to-raster mapping
-    const at::Tensor& inv_perm_fwd,              // (total_L,) [Int32] - Raster-to-scan forward slot
-    const std::optional<at::Tensor>& inv_perm_rev, // (total_L,) [Int32] - Raster-to-scan reverse slot (when bidir)
-    const at::Tensor& cu_seq_lens_scan,          // (B_scan + 1,) [Int32] - Cumulative lengths of scan sequences
-    int64_t total_L,                             // scalar [int64] - Number of raster tokens
-    int64_t num_q_heads,                         // scalar [int64] - Query heads
-    int64_t num_kv_heads,                        // scalar [int64] - KV heads
-    int64_t d_k = 64,                            // scalar [int64] - Key dimension
-    int64_t d_v = 64,                            // scalar [int64] - Value dimension
-    int64_t chunk_size = 64,                     // scalar [int64] - Chunk size
-    double eps = 1e-5,                           // scalar [double] - RMSNorm epsilon
-    double bidir_merge_scale = 0.5,              // scalar [double] - Bidirectional merge scale
-    bool is_training = true,                     // scalar [bool] - Save O_raw and o_rstd when true
-    bool has_perm = true,                        // scalar [bool] - Use perm mapping when true
-    bool bidirectional = false                   // scalar [bool] - Merge fwd and rev outputs when true
-);
-
-// Outputs: (dq_h, dk_ext, dG_ext [FP32], dR_out, dS_out [FP32], d_o_norm_weight, d_proj_inout)
-std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>
-vision_output_combine_bwd(
-    const at::Tensor& grad_out_tok,              // (total_L, num_q_heads * d_v) [FP16] - Raster upstream gradient
-    const at::Tensor& O_raw,                     // (num_q_heads, N_scan, d_v) [FP16] - Saved pre-norm output
-    const at::Tensor& o_rstd,                    // (num_q_heads, N_scan) [FP32] - Saved per-head rstd
-    const at::Tensor& proj,                      // (total_L, total_proj_dim) [FP16] - Saved raster projection
-    const at::Tensor& o_norm_weight,             // (d_v,) [FP16] - Per-head RMSNorm weight
-    const at::Tensor& q_h,                       // (num_q_heads, N_scan, d_k) [FP16] - Scaled normalized Query
-    const at::Tensor& k_h,                       // (num_kv_heads, N_scan, d_k) [FP16] - Normalized Key
-    const at::Tensor& G_log2_h,                  // (num_kv_heads, N_scan, d_k) [FP32] - Chunk cumsum log2 decay
-    const at::Tensor& S_list,                    // (num_kv_heads, num_chunks_scan, d_v, d_k) [FP32] - Chunk initial states
-    const at::Tensor& R_list,                    // (num_kv_heads, num_chunks_scan, 64, d_v) [FP16] - Residual matrix R
-    const at::Tensor& perm_scan,                 // (N_scan,) [Int32] - Scan-to-raster mapping
-    const at::Tensor& inv_perm_fwd,              // (total_L,) [Int32] - Raster-to-scan forward slot
-    const std::optional<at::Tensor>& inv_perm_rev, // (total_L,) [Int32] - Raster-to-scan reverse slot (when bidir)
-    const at::Tensor& cu_seq_lens_scan,          // (B_scan + 1,) [Int32] - Cumulative lengths of scan sequences
-    at::Tensor& d_proj_inout,                    // (total_L, total_proj_dim) [FP16] - Grad projection (writes o_gate slice)
-    int64_t total_L,                             // scalar [int64] - Number of raster tokens
-    int64_t num_q_heads,                         // scalar [int64] - Query heads
-    int64_t num_kv_heads,                        // scalar [int64] - KV heads
-    int64_t d_k = 64,                            // scalar [int64] - Key dimension
-    int64_t d_v = 64,                            // scalar [int64] - Value dimension
-    int64_t chunk_size = 64,                     // scalar [int64] - Chunk size
-    double bidir_merge_scale = 0.5,              // scalar [double] - Bidirectional merge scale
-    bool has_perm = true,                        // scalar [bool] - Use perm mapping when true
-    bool bidirectional = false                   // scalar [bool] - Compute dual-direction VJP when true
-);
-
-// 4. Memory-Optimized Sliced Boundary Forward & In-Place Backward Ops
+// 2. Sliced Projection Epilogue & Output Combine Operators (SM75 VRAM-Optimized)
 
 // Outputs: (q_h, k_h, v_h, q_inv_norm, k_inv_norm)
 std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>
@@ -317,4 +203,34 @@ vision_output_combine_core_bwd(
     int64_t d_k = 64,                            // scalar [int64] - Key dimension
     int64_t d_v = 64,                            // scalar [int64] - Value dimension
     int64_t chunk_size = 64                      // scalar [int64] - Chunk size
+);
+
+// Forward output combine + permuted/bidirectional RMSNorm * SiLU(o_gate) merge with optional in-place buffer reuse.
+// Outputs: (out_tok, O_raw, o_rstd)
+std::tuple<at::Tensor, at::Tensor, at::Tensor>
+vision_output_combine_fwd(
+    at::Tensor& q_h_inout,                       // (num_q_heads, N_scan, d_k) [FP16] - Scaled normalized Query (may alias O_raw)
+    const at::Tensor& k_h,                       // (num_kv_heads, N_scan, d_k) [FP16] - Normalized Key
+    const at::Tensor& G_log2_h,                  // (num_kv_heads, N_scan, d_k) [FP32] - Chunk cumsum log2 decay
+    const at::Tensor& S_list,                    // (num_kv_heads, num_chunks_scan, d_v, d_k) [FP32] - Chunk initial states
+    const at::Tensor& R_list,                    // (num_kv_heads, num_chunks_scan, 64, d_v) [FP16] - Residual matrix R
+    at::Tensor& o_gate_inout,                    // (total_L, num_q_heads * d_v) [FP16] - Raster o_gate slice (may alias out_tok)
+    const at::Tensor& o_norm_weight,             // (d_v,) [FP16] - Per-head RMSNorm weight
+    const at::Tensor& perm_scan,                 // (N_scan,) [Int32] - Scan-to-raster mapping
+    const at::Tensor& inv_perm_fwd,              // (total_L,) [Int32] - Raster-to-scan forward slot
+    const std::optional<at::Tensor>& inv_perm_rev, // (total_L,) [Int32] - Raster-to-scan reverse slot (when bidir)
+    const at::Tensor& cu_seq_lens_scan,          // (B_scan + 1,) [Int32] - Cumulative lengths of scan sequences
+    int64_t total_L,                             // scalar [int64] - Number of raster tokens
+    int64_t num_q_heads,                         // scalar [int64] - Query heads
+    int64_t num_kv_heads,                        // scalar [int64] - KV heads
+    int64_t d_k = 64,                            // scalar [int64] - Key dimension
+    int64_t d_v = 64,                            // scalar [int64] - Value dimension
+    int64_t chunk_size = 64,                     // scalar [int64] - Chunk size
+    double eps = 1e-5,                           // scalar [double] - RMSNorm epsilon
+    double bidir_merge_scale = 0.5,              // scalar [double] - Bidirectional merge scale
+    bool is_training = true,                     // scalar [bool] - Save O_raw and o_rstd when true
+    bool has_perm = true,                        // scalar [bool] - Use perm mapping when true
+    bool bidirectional = false,                  // scalar [bool] - Merge fwd and rev outputs when true
+    bool inplace_ogate = false,                  // scalar [bool] - Reuse o_gate_inout in-place as out_tok
+    bool inplace_q_to_oraw = false               // scalar [bool] - Reuse q_h_inout in-place as O_raw
 );

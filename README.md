@@ -69,23 +69,16 @@ When `bidirectional=True`, the forward pass runs the chosen `scan_mode` and its 
 
 ## Architecture & kernel design
 
-Both runtime modes reuse the core chunkwise WY factorization and chunk scan operators (`torch.ops.deltanet.*`) from `Varlen-Gated-DeltaNet` and register fake meta kernels via `torch.library.register_fake` for `torch.compile`.
+`vision_deltanet` uses a single **sliced-projection, activation-recompute, and in-place buffer reuse** runtime backed by `torch.ops.deltanet.*` (`Varlen-Gated-DeltaNet`) for chunkwise WY/scan execution and registers fake meta kernels via `torch.library.register_fake` for `torch.compile`.
 
-### Phase 1: token-boundary permutation (`impl="boundary_perm"`)
+1. **Sliced projection & recompute boundary (`vision_conv_act_l2_{fwd,bwd_inplace}`, `vision_gates_decay_{fwd,bwd_inplace}`):** Evaluates `W_qkv`, `W_bwf`, and `W_ogate` slices sequentially (`torch.mm`) and frees projections immediately rather than holding a monolithic `[total_L, 3584]` tensor. In backward, recomputes slices on the fly and reuses `(dq, dk, dv)` and `(db, dw, dG)` buffers in-place (`0 B` conv/dual-merge scratch).
+2. **In-place output combine & merge (`vision_output_combine_fwd`, `vision_out_norm_swiglu_bwd_inplace`, `vision_output_combine_core_bwd`):** Aliases `q_h -> O_raw` and `o_gate -> out_tok` directly in forward (`inplace_q_to_oraw`, `inplace_ogate`), and in backward recomputes `out_tok` while overwriting `(grad_out_tok, O_raw, o_gate)` in-place.
+3. **Forward-only & E2E head-group tiling:** In `torch.no_grad()` mode, `_forward_vision_nograd` skips all backward intermediates (`S_list`, `R_list`, `O_raw`, `o_rstd`) and tiles large inputs (`total_L >= 4096`) per image and head group (`h_tile`) plus token-chunked SwiGLU MLP (`token_chunk = 8192`). During training, large/bidirectional batches tile backward Stage B2 end-to-end by image, direction, and head group.
 
-Computes `(perm, inv_perm, cu_seqlens_eff)` on GPU with `kernel_vision_build_scan_perm`, applies 128-bit vectorized row gathers (`kernel_vision_gather_rows_fwd/bwd`) into scan order around `torch.ops.deltanet.*`, and merges bidirectional streams back to raster order without atomics via `kernel_vision_dual_gather_add_fwd/bwd`.
+### Known kernel constraints & design notes
 
-### Phase 2: fused boundary epilogue & merge (`impl="fused"`, default)
-
-Eliminates intermediate `2B` projection (`proj_2b`) and output token (`out_tok_2b`) buffers and eliminates `atomicAdd` on `d_proj` through 11 fused boundary CUDA/CuTe kernels across two stages:
-
-1. **Projection-to-scan input boundary (`vision_proj_conv_prep_{fwd,bwd}`):** Computes `conv_act_l2_perm` (`11,264 B` SMEM), `gates_decay_betaguard_perm` (`16,384 B` SMEM), backward `conv_dx_gather` (`2,048 B` SMEM), `gates_decay_perm_bwd` (`16,400 B` SMEM), and `bwf_dual_merge_bwd` directly from `[total_L, proj_dim]` into scan order.
-2. **Core-to-raster output combine (`vision_output_combine_{fwd,bwd}`):** Fuses `output_combine_fwd` (`32,768 B` SMEM), `out_norm_swiglu_merge_fwd`, backward `out_norm_swiglu_merge_bwd` (`4,096 B` SMEM), `output_combine_dR_dS_dQinter_bwd` (`32,768 B` SMEM), and `output_combine_intra_dqk_bwd` (`32,768 B` SMEM) directly across scan-to-raster indices.
-
-### Known kernel constraints & design tradeoffs
-
-- **Core shape constraints:** Custom kernels require `d_k == 64`, `d_v == 64`, `chunk_size == 64`, `conv_size == 4`, `D % 8 == 0`, FP16 inputs/weights with FP32 gates and recurrent states, and compute capability `SM75` (`sm_75` / `compute_75` PTX). Unidirectional `SEQ_FWD` falls back directly to the zero-overhead unpermuted `deltanet_v2` fast path.
-- **Phase 1 vs. Phase 2 memory tradeoff:** `boundary_perm` allocates `2B` temporary projection and token-output buffers when `bidirectional=True`, whereas `fused` reads `[total_L, ...]` directly with shared weights via bijective indices at the cost of non-coalesced permutation reads on irregular diagonal patterns.
+- **Core shape constraints:** Custom kernels require `d_k == 64`, `d_v == 64`, `chunk_size == 64`, `conv_size == 4`, `D % 8 == 0`, FP16 inputs/weights with FP32 gates and recurrent states, and compute capability `SM75` (`sm_75` / `compute_75` PTX).
+- **Minimal backward state:** Only `(S_list, R_list, O_raw, o_rstd)` (plus `(rstd1, h, rstd2, gate_up)` when SwiGLU MLP is enabled) are kept between forward and backward; un-aliased intermediates are released via `ctx._saved_bufs` (`pop()`) as each backward stage finishes.
 - **Varlen metadata note:** Packed varlen execution reads `cu_seqlens` bounds on host to size batch metadata (`num_seqs`, `total_L`), whereas dense `(B, H, W, C)` shapes without `grid_hw` cache host geometry by `(B, H, W)`.
 
 ---
@@ -95,9 +88,9 @@ Eliminates intermediate `2B` projection (`proj_2b`) and output token (`out_tok_2
 > [!NOTE]
 > CUDA compilation, correctness tests, Nsight Compute (`ncu`) traces, and SM75 timing runs are configured via [benchmark/demo.ipynb](benchmark/demo.ipynb) and have not yet been executed in this code-only environment. Run the notebook or CLI commands below on a Turing GPU (such as Colab Tesla T4) to populate `assets/vision_benchmark.png`, `.ncu-rep` profiles, and measured latency tables.
 
-### Correctness & A/B parity suites
+### Correctness & tiling parity suites
 
-[tests/test_correctness.py](tests/test_correctness.py) covers four verification suites across all 10 `ScanMode` values, bidirectional `2B` pairing, multi-resolution packed varlen batches, `torch.compile` fake-tensor checks, Phase 2 vs. Phase 1 Fwd+Bwd parity, and 20x bitwise determinism:
+[tests/test_correctness.py](tests/test_correctness.py) covers four verification suites across all 10 `ScanMode` values, bidirectional `2B` pairing, multi-resolution packed varlen batches, `torch.compile` fake-tensor checks, `torch.no_grad()` forward-only tiling parity, E2E head-group tiled backward gradient parity (`_FORCE_CORE_TILED`), `64x64` Peak VRAM sanity checks, and 20x bitwise determinism:
 
 ```bash
 python tests/test_correctness.py
@@ -105,14 +98,16 @@ python tests/test_correctness.py
 
 ### Benchmark & Nsight Compute workflow
 
-[tests/bench_vision.py](tests/bench_vision.py) benchmarks single-layer Fwd+Bwd latency and peak VRAM against a dense PyTorch SDPA + SwiGLU baseline across resolutions (`14x14` to `128x128`) and a 4-layer alternating `VisionDeltaNetStack`:
+[tests/bench_vision.py](tests/bench_vision.py) benchmarks:
+- **Part A (`14x14 .. 128x128`):** Single-layer Fwd (latency + VRAM) and Fwd+Bwd (latency, throughput, Peak VRAM) vs PyTorch Reference and ViT Attention (`Eager` & `SDPA`).
+- **Part B (Uniform Stack with SwiGLU MLP):** `4L` ViT Eager/SDPA vs `4L`/`8L` Unidir Vision-GDN2 (`1-dir/layer`) vs `4L` Bidir Vision-GDN2 (`2-dir/layer`).
+- **Part C (4-Stage Hierarchical Backbone with `2x2` Patch Merging):** `10L [2,2,4,2]` ViT SDPA vs `20L [4,4,8,4]` Unidir Vision-GDN2 vs `10L [2,2,4,2]` Bidir Vision-GDN2 at `Stage4-64` and `Stage4-128`.
 
 ```bash
-# Single-resolution or full sweep with Phase 1 vs Phase 2 comparison
-python tests/bench_vision.py --ab-phases --save-plot assets/vision_benchmark.png --save-md benchmark/vision_results.md --save-json benchmark/vision_results.json
+python tests/bench_vision.py --save-plot assets/vision_benchmark.png --save-md benchmark/vision_results.md --save-json benchmark/vision_results.json
 ```
 
-[benchmark/demo.ipynb](benchmark/demo.ipynb) also includes automated `ncu --set full --import-source yes` commands targeting all 16 custom Vision CUDA kernels across `src/scan_perm_{fwd,bwd}.cu`, `src/vision_proj_conv_prep_{fwd,bwd}.cu`, and `src/vision_output_combine_{fwd,bwd}.cu` (`benchmark/*.ncu-rep`).
+[benchmark/demo.ipynb](benchmark/demo.ipynb) also includes automated `ncu --set full --import-source yes` commands targeting all 17 custom Vision CUDA kernels across `src/scan_perm_{fwd,bwd}.cu`, `src/vision_proj_conv_prep_{fwd,bwd}.cu`, and `src/vision_output_combine_{fwd,bwd}.cu` (`benchmark/*.ncu-rep`).
 
 ---
 
@@ -170,7 +165,7 @@ block = VisionDeltaBlock(
 ).cuda().half()
 
 x = torch.randn(4, 28, 28, 256, device="cuda", dtype=torch.float16)
-y = block(x, kernel_impl="auto")  # uses fused Phase 2 ops when compiled
+y = block(x)  # sliced-projection + in-place output combine kernel path
 print(y.shape)  # torch.Size([4, 28, 28, 256])
 ```
 
@@ -233,23 +228,23 @@ Vision-Gated-DeltaNet/
 │   └── demo.ipynb                   # End-to-end Colab/T4 setup, tests, NCU profiling & benchmark notebook
 ├── include/
 │   ├── vision_deltanet_common.cuh   # Host-safe enums, strides, constants & CUDA helpers
-│   └── vision_deltanet_ops.cuh      # C++ declarations for all Phase 1 & Phase 2 operators
+│   └── vision_deltanet_ops.cuh      # C++ declarations for all Vision & sliced/in-place operators
 ├── src/
 │   ├── binding.cpp                  # PyTorch dispatcher (TORCH_LIBRARY) & pybind11 bindings
-│   ├── scan_perm_fwd.cu             # Phase 1 varlen scan permutation & forward gather/dual-gather kernels
-│   ├── scan_perm_bwd.cu             # Phase 1 backward gather & dual-gather gradient kernels
-│   ├── vision_proj_conv_prep_fwd.cu # Phase 2 fused conv1d + L2 + gates/beta_guard + permutation forward
-│   ├── vision_proj_conv_prep_bwd.cu # Phase 2 backward conv dx + gates + bwf dual-merge kernels
-│   ├── vision_output_combine_fwd.cu # Phase 2 fused WY/scan output combine + RMSNorm/SwiGLU forward
-│   └── vision_output_combine_bwd.cu # Phase 2 fused output combine & norm/SwiGLU backward kernels
+│   ├── scan_perm_fwd.cu             # Varlen scan permutation & forward gather/dual-gather kernels
+│   ├── scan_perm_bwd.cu             # Backward gather & dual-gather gradient kernels
+│   ├── vision_proj_conv_prep_fwd.cu # Sliced conv1d + L2 + gates/beta_guard + permutation forward
+│   ├── vision_proj_conv_prep_bwd.cu # In-place conv dx + gates + bwf dual-merge backward kernels
+│   ├── vision_output_combine_fwd.cu # In-place output combine + RMSNorm/SwiGLU forward
+│   └── vision_output_combine_bwd.cu # In-place out-norm/SwiGLU merge + core output combine bwd
 ├── tests/
 │   ├── utils.py                     # Parity assertions, gradient checks & CUDA graph benchmarking helpers
-│   ├── test_correctness.py          # Suites 1-4: ScanMode bijection, ref/Phase1/Phase2 & determinism tests
-│   └── bench_vision.py              # SDPA/SwiGLU vs VisionDeltaBlock/Stack benchmark & Phase 1/2 comparison
+│   ├── test_correctness.py          # Suites 1-4: ScanMode bijection, ref parity, tiling & determinism tests
+│   └── bench_vision.py              # Parts A/B/C benchmarks: token mixer, 4L/8L stacks & 4-stage backbones
 ├── vision_deltanet/
 │   ├── __init__.py                  # Public exports (ScanMode, VisionDeltaBlock, VisionDeltaNetStack, ...)
 │   ├── scan.py                      # ScanMode enum, reference CPU bijections & VisionScanCache
-│   ├── ops.py                       # Autograd VisionDeltaBlockFn, register_fake & boundary_perm/fused dispatch
+│   ├── ops.py                       # Autograd VisionDeltaBlockFn, register_fake, tiling & in-place dispatch
 │   └── model.py                     # VisionDeltaBlock & VisionDeltaNetStack nn.Modules
 ├── wheels/                          # Pre-built wheels (deltanet_v2-2.0.0 & vision_deltanet)
 ├── setup.py                         # Wheel reuse / SM75 CUDA+CuTe extension builder
