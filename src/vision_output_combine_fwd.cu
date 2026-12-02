@@ -985,8 +985,17 @@ vision_output_combine_fwd(
 
     int64_t num_chunks     = meta.num_chunks;
     int64_t num_groups     = num_q_heads / num_kv_heads;
-    int64_t offset_ogate   = num_q_heads * d_k + 3 * num_kv_heads * d_k + 2 * num_kv_heads * d_v;
-    int64_t total_proj_dim = offset_ogate + num_q_heads * d_v;
+    int64_t D_out          = num_q_heads * d_v;
+    int64_t full_ogate_off = num_q_heads * d_k + 3 * num_kv_heads * d_k + 2 * num_kv_heads * d_v;
+    int64_t full_proj_dim  = full_ogate_off + D_out;
+
+    TORCH_CHECK(proj.is_cuda() && proj.scalar_type() == at::ScalarType::Half &&
+                proj.dim() == 2 && proj.is_contiguous() && proj.size(0) == total_L,
+                "proj must be contiguous CUDA float16 (total_L, C)");
+    TORCH_CHECK(proj.size(1) == D_out || proj.size(1) == full_proj_dim,
+                "proj column dimension must equal D_out (sliced o_gate) or total_proj_dim");
+    int64_t total_proj_dim = proj.size(1);
+    int64_t offset_ogate   = (total_proj_dim == D_out) ? 0 : full_ogate_off;
 
     TORCH_CHECK(q_h.size(0) == num_q_heads && q_h.size(2) == d_k, "q_h shape mismatch");
     TORCH_CHECK(k_h.size(0) == num_kv_heads && k_h.size(1) == N_scan && k_h.size(2) == d_k, "k_h shape mismatch");
@@ -996,7 +1005,6 @@ vision_output_combine_fwd(
                 S_list.size(2) == d_v && S_list.size(3) == d_k, "S_list shape mismatch");
     TORCH_CHECK(R_list.size(0) == num_kv_heads && R_list.size(1) == num_chunks &&
                 R_list.size(2) == chunk_size && R_list.size(3) == d_v, "R_list shape mismatch");
-    TORCH_CHECK(proj.size(0) == total_L && proj.size(1) == total_proj_dim, "proj shape mismatch");
     TORCH_CHECK(o_norm_weight.size(0) == d_v, "o_norm_weight shape mismatch");
 
     auto h_opts = q_h.options();

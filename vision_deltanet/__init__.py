@@ -34,6 +34,7 @@ from vision_deltanet.ops import (
     core_ops,
     custom_ops,
     has_fused_boundary_ops,
+    has_sliced_memory_ops,
 )
 from vision_deltanet.model import VisionDeltaBlock, VisionDeltaNetStack
 
@@ -54,4 +55,5 @@ __all__ = [
     "core_ops",
     "custom_ops",
     "has_fused_boundary_ops",
+    "has_sliced_memory_ops",
 ]

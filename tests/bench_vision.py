@@ -12,10 +12,11 @@ Supports --ab-phases, --save-plot, --save-md, and --save-json.
 """
 
 import argparse
+import gc
 import json
 import os
 import sys
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import torch
 
@@ -29,6 +30,7 @@ from vision_deltanet import (
     VisionDeltaNetStack,
     VisionScanCache,
     has_fused_boundary_ops,
+    has_sliced_memory_ops,
 )
 from tests.utils import (
     ViTSDPABlock,
@@ -74,7 +76,7 @@ def run_part_a_resolution_benchmark(
     print_section("PART A: VISION TOKEN MIXER SCALING (L = 196 .. 16384)")
     print(
         f"Config: B={batch_size}, d_model={d_model}, H_q={num_q_heads}, H_kv={num_kv_heads}, "
-        f"d_k=64, d_v=64, dtype={dtype}, fused_phase2={has_fused_boundary_ops()}"
+        f"d_k=64, d_v=64, dtype={dtype}, fused_phase2={has_fused_boundary_ops()}, sliced_mem={has_sliced_memory_ops()}"
     )
 
     results: List[Dict[str, Any]] = []
@@ -86,29 +88,32 @@ def run_part_a_resolution_benchmark(
         print(f"\n---> Resolution {H}x{W} (L={L}, Tokens={total_toks}) ...")
         x_base = torch.randn(batch_size, H, W, d_model, device=device, dtype=dtype)
 
-        # Define benchmark variants
-        variants: List[Tuple[str, Any, bool, int]] = []
+        # Build isolated factory specs so only one model & its grads occupy VRAM at a time
+        variants: List[Tuple[str, Callable[[], Any], Callable[[Any, torch.Tensor], torch.Tensor], bool]] = []
 
-        # 1. PyTorch Ref (Unfused & Compiled) on HORIZ_FWD
-        blk_ref = VisionDeltaBlock(
-            d_model=d_model, num_q_heads=num_q_heads, num_kv_heads=num_kv_heads,
-            hidden_dim=None, scan_mode=ScanMode.ZIGZAG_HORIZ_FWD, bidirectional=False,
-        ).to(device=device, dtype=dtype).train()
-        variants.append(("PyTorch Ref (Unfused)", lambda m=blk_ref: m(x_base.detach().clone().requires_grad_(True), use_kernel=False), False, 1))
+        def _build_ref():
+            return VisionDeltaBlock(
+                d_model=d_model, num_q_heads=num_q_heads, num_kv_heads=num_kv_heads,
+                hidden_dim=None, scan_mode=ScanMode.ZIGZAG_HORIZ_FWD, bidirectional=False,
+            ).to(device=device, dtype=dtype).train()
 
-        if hasattr(torch, "_dynamo"):
-            torch._dynamo.reset()
-        ref_comp = _compile_or_none(_RefTokenMixer(blk_ref), f"Ref_{H}x{W}", fullgraph=True)
-        if ref_comp is not None and L <= 4096:
-            variants.append(("PyTorch Ref (Compiled)", lambda m=ref_comp: m(x_base.detach().clone().requires_grad_(True)), False, 1))
+        variants.append(("PyTorch Ref (Unfused)", _build_ref, lambda m, xi: m(xi, use_kernel=False), False))
 
-        # 2. ViT Self-Attention (SDPA)
-        vit_attn = ViTSDPABlock(
-            d_model=d_model, num_q_heads=num_q_heads, num_kv_heads=num_kv_heads, hidden_dim=None,
-        ).to(device=device, dtype=dtype).train()
-        variants.append(("ViT Attention (SDPA)", lambda m=vit_attn: m(x_base.detach().clone().requires_grad_(True)), False, 1))
+        if L <= 4096:
+            def _build_ref_compiled(h=H, w=W):
+                if hasattr(torch, "_dynamo"):
+                    torch._dynamo.reset()
+                return _compile_or_none(_RefTokenMixer(_build_ref()), f"Ref_{h}x{w}", fullgraph=True)
 
-        # 3. Vision-GDN2 Unidirectional modes
+            variants.append(("PyTorch Ref (Compiled)", _build_ref_compiled, lambda m, xi: m(xi), False))
+
+        def _build_vit():
+            return ViTSDPABlock(
+                d_model=d_model, num_q_heads=num_q_heads, num_kv_heads=num_kv_heads, hidden_dim=None,
+            ).to(device=device, dtype=dtype).train()
+
+        variants.append(("ViT Attention (SDPA)", _build_vit, lambda m, xi: m(xi), False))
+
         kernel_impl_default = "auto"
         scan_modes = [
             ("Vision-GDN2 SEQ_FWD", ScanMode.SEQ_FWD, False, kernel_impl_default),
@@ -121,25 +126,36 @@ def run_part_a_resolution_benchmark(
             scan_modes.insert(1, ("Vision-GDN2 HORIZ_FWD (P1)", ScanMode.ZIGZAG_HORIZ_FWD, False, "boundary_perm"))
             scan_modes.append(("Vision-GDN2 Bidir HORIZ (P1)", ScanMode.ZIGZAG_HORIZ_FWD, True, "boundary_perm"))
 
-        # Pre-populate scan cache outside timing if testing steady-state step
         for label, mode, bidir, kimpl in scan_modes:
-            blk = VisionDeltaBlock(
-                d_model=d_model, num_q_heads=num_q_heads, num_kv_heads=num_kv_heads,
-                hidden_dim=None, scan_mode=mode, bidirectional=bidir,
-            ).to(device=device, dtype=dtype).train()
-            variants.append(
-                (label, lambda m=blk, ki=kimpl: m(x_base.detach().clone().requires_grad_(True), scan_cache=cache, use_kernel=True, kernel_impl=ki), bidir, 2 if bidir else 1)
-            )
+            def _build_gdn(m_mode=mode, m_bidir=bidir):
+                return VisionDeltaBlock(
+                    d_model=d_model, num_q_heads=num_q_heads, num_kv_heads=num_kv_heads,
+                    hidden_dim=None, scan_mode=m_mode, bidirectional=m_bidir,
+                ).to(device=device, dtype=dtype).train()
 
-        for label, runner, bidir, _ in variants:
-            # Measure Forward only
+            variants.append((
+                label,
+                _build_gdn,
+                lambda m, xi, m_ki=kimpl: m(xi, scan_cache=cache, use_kernel=True, kernel_impl=m_ki),
+                bidir,
+            ))
+
+        for label, builder_fn, call_fn, bidir in variants:
+            mod = builder_fn()
+            if mod is None:
+                continue
+
             with torch.no_grad():
-                fwd_stats = measure_performance(lambda: runner(), num_warmup=num_warmup, num_iters=num_iters, device=device)
+                fwd_stats = measure_performance(
+                    lambda m=mod: call_fn(m, x_base), num_warmup=num_warmup, num_iters=num_iters, device=device
+                )
 
-            # Measure Forward + Backward
-            def _fwd_bwd():
-                out = runner()
+            def _fwd_bwd(m=mod):
+                m.zero_grad(set_to_none=True)
+                xi = x_base.detach().clone().requires_grad_(True)
+                out = call_fn(m, xi)
                 out.sum().backward()
+                del out, xi
 
             bwd_stats = measure_performance(_fwd_bwd, num_warmup=num_warmup, num_iters=num_iters, device=device)
 
@@ -175,6 +191,19 @@ def run_part_a_resolution_benchmark(
                 "status": bwd_stats["status"],
             })
 
+            del mod
+            if label == "PyTorch Ref (Compiled)" and hasattr(torch, "_dynamo"):
+                torch._dynamo.reset()
+            gc.collect()
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+
+        cache.clear()
+        del x_base
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+
     return results
 
 
@@ -200,29 +229,38 @@ def run_part_b_stack_benchmark(
         L = H * W
         x = torch.randn(batch_size, H, W, d_model, device=device, dtype=dtype)
 
-        vit_stack = torch.nn.Sequential(
-            *[ViTSDPABlock(d_model, num_q_heads, num_kv_heads, hidden_dim=hidden_dim) for _ in range(depth)]
-        ).to(device=device, dtype=dtype).train()
+        stack_specs = [
+            (
+                "ViT SDPA Stack",
+                lambda: torch.nn.Sequential(
+                    *[ViTSDPABlock(d_model, num_q_heads, num_kv_heads, hidden_dim=hidden_dim) for _ in range(depth)]
+                ).to(device=device, dtype=dtype).train(),
+            ),
+            (
+                "Vision-GDN2 Alternating Stack",
+                lambda: VisionDeltaNetStack(
+                    depth=depth, d_model=d_model, num_q_heads=num_q_heads, num_kv_heads=num_kv_heads,
+                    hidden_dim=hidden_dim, bidirectional=False,
+                ).to(device=device, dtype=dtype).train(),
+            ),
+            (
+                "Vision-GDN2 Bidirectional Stack",
+                lambda: VisionDeltaNetStack(
+                    depth=depth, d_model=d_model, num_q_heads=num_q_heads, num_kv_heads=num_kv_heads,
+                    hidden_dim=hidden_dim, bidirectional=True,
+                ).to(device=device, dtype=dtype).train(),
+            ),
+        ]
 
-        v_unidir = VisionDeltaNetStack(
-            depth=depth, d_model=d_model, num_q_heads=num_q_heads, num_kv_heads=num_kv_heads,
-            hidden_dim=hidden_dim, bidirectional=False,
-        ).to(device=device, dtype=dtype).train()
+        for label, builder_fn in stack_specs:
+            mod = builder_fn()
 
-        v_bidir = VisionDeltaNetStack(
-            depth=depth, d_model=d_model, num_q_heads=num_q_heads, num_kv_heads=num_kv_heads,
-            hidden_dim=hidden_dim, bidirectional=True,
-        ).to(device=device, dtype=dtype).train()
-
-        for label, mod in [
-            ("ViT SDPA Stack", vit_stack),
-            ("Vision-GDN2 Alternating Stack", v_unidir),
-            ("Vision-GDN2 Bidirectional Stack", v_bidir),
-        ]:
             def _step(m=mod):
+                m.zero_grad(set_to_none=True)
                 xi = x.detach().clone().requires_grad_(True)
                 y = m(xi)
                 y.sum().backward()
+                del y, xi
 
             st = measure_performance(_step, num_warmup=num_warmup, num_iters=num_iters, device=device)
             tok_s = (batch_size * L) / (st["latency_ms"] * 1e-3) if st["status"] == "OK" else float("nan")
@@ -239,6 +277,16 @@ def run_part_b_stack_benchmark(
                 "vram_mb": st["peak_alloc_mb"],
                 "status": st["status"],
             })
+
+            del mod
+            gc.collect()
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+
+        del x
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
     return rows
 
 

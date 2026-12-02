@@ -36,22 +36,24 @@ template <
     int D_V,
     bool HAS_PERM,
     bool BIDIR,
+    bool RECONSTRUCT_OUT_TOK,
     typename TiledCopyHalf,
     typename RowCopy64
 >
 __global__ void __launch_bounds__(NUM_THREADS) kernel_vision_out_norm_swiglu_merge_bwd(
-    const T*       __restrict__ gGradOutTok,      // (total_L, H_q * 64) [FP16] - Raster upstream gradient
-    const T*       __restrict__ gO_raw,           // (H_q, N_scan, 64) [FP16] - Saved pre-norm output in scan order
+    const T*       gGradOutTok,                   // (total_L, H_q * 64) [FP16] - Raster upstream gradient (may alias gOutTokOut)
+    const T*       gO_raw,                        // (H_q, N_scan, 64) [FP16] - Saved pre-norm output in scan order (may alias gDO_raw)
     const float*   __restrict__ gO_rstd,          // (H_q, N_scan) [FP32] - Saved per-head rstd in scan order
-    const T*       __restrict__ gProj,            // (total_L, total_proj_dim) [FP16] - Raster unified projection
+    const T*       gProj,                         // (total_L, total_proj_dim) [FP16] - Projection / o_gate (may alias gDProj_inout)
     const T*       __restrict__ gONormW,          // (64,) [FP16] - Per-head RMSNorm weight
     const int32_t* __restrict__ inv_perm_fwd_ptr, // (total_L,) [Int32] - Raster-to-forward-scan slot (nullable if !HAS_PERM)
     const int32_t* __restrict__ inv_perm_rev_ptr, // (total_L,) [Int32] - Raster-to-reverse-scan slot (nullable if !BIDIR)
     const int32_t* __restrict__ chunk_offsets,    // (num_chunks + 1,) [Int32] - Raster chunk token starts
     const int32_t* __restrict__ chunk_valid_lens, // (num_chunks,) [Int32] - Valid tokens per raster chunk
-    T*             __restrict__ gDO_raw,          // (H_q, N_scan, 64) [FP16] - Output grad w.r.t. O_raw in scan order
-    T*             __restrict__ gDProj_inout,     // (total_L, total_proj_dim) [FP16] - Writes o_gate grad slice in raster order
+    T*             gDO_raw,                       // (H_q, N_scan, 64) [FP16] - Output grad w.r.t. O_raw (may alias gO_raw)
+    T*             gDProj_inout,                  // (total_L, total_proj_dim) [FP16] - Writes o_gate grad slice (may alias gProj)
     float*         __restrict__ gDONormW_fp32,    // (64,) [FP32] - Accumulated weight gradient
+    T*             gOutTokOut,                    // (total_L, H_q * 64) [FP16] - Reconstructed out_tok (nullable if !RECONSTRUCT_OUT_TOK)
     int64_t num_q_heads,                          // scalar [int64] - Total Query heads
     int64_t num_chunks_orig,                      // scalar [int64] - Raster chunk count across original batch
     int64_t total_L,                              // scalar [int64] - Original raster tokens
@@ -299,14 +301,22 @@ __global__ void __launch_bounds__(NUM_THREADS) kernel_vision_out_norm_swiglu_mer
 
             #pragma unroll
             for (int v = 0; v < 8; ++v) {
-                float d_ogate = go_eff[v] * ((on_fwd[v] + on_rev[v]) * r_ow[v]) * dsilu_g[v];
+                float o_norm_sum = (on_fwd[v] + on_rev[v]) * r_ow[v];
+                float d_ogate    = go_eff[v] * o_norm_sum * dsilu_g[v];
                 tCrOGate(v, m, Int<0>{}) = float_to_out<T>(d_ogate);
+                if constexpr (RECONSTRUCT_OUT_TOK) {
+                    tCrGO(v, m, Int<0>{}) = float_to_out<T>((merge_scale * o_norm_sum) * silu_g[v]);
+                }
             }
         } else {
             #pragma unroll
             for (int v = 0; v < 8; ++v) {
-                float d_ogate = go_eff[v] * (on_fwd[v] * r_ow[v]) * dsilu_g[v];
+                float o_norm_v = on_fwd[v] * r_ow[v];
+                float d_ogate  = go_eff[v] * o_norm_v * dsilu_g[v];
                 tCrOGate(v, m, Int<0>{}) = float_to_out<T>(d_ogate);
+                if constexpr (RECONSTRUCT_OUT_TOK) {
+                    tCrGO(v, m, Int<0>{}) = float_to_out<T>(o_norm_v * silu_g[v]);
+                }
             }
         }
     }
@@ -320,6 +330,19 @@ __global__ void __launch_bounds__(NUM_THREADS) kernel_vision_out_norm_swiglu_mer
         cute::copy_if(tiled_copy_h, tPredHalf64, tCrOGate, tXgDGate);
         if constexpr (!HAS_PERM && !BIDIR) {
             cute::copy_if(tiled_copy_h, tPredHalf64, tCrORaw, tXgDORaw);
+        }
+    }
+
+    if constexpr (RECONSTRUCT_OUT_TOK) {
+        auto gOutTokOut_tile = make_tensor(
+            make_gmem_ptr(gOutTokOut + static_cast<int64_t>(chunk_start) * tok_stride + static_cast<int64_t>(h_q) * D_V),
+            make_layout(make_shape(Int<CHUNK_SIZE>{}, Int<D_V>{}), make_stride(tok_stride, Int<1>{}))
+        );
+        auto tXgOutTokOut = thr_copy_h.partition_D(gOutTokOut_tile);
+        if (valid_len == CHUNK_SIZE) {
+            cute::copy(tiled_copy_h, tCrGO, tXgOutTokOut);
+        } else {
+            cute::copy_if(tiled_copy_h, tPredHalf64, tCrGO, tXgOutTokOut);
         }
     }
 
@@ -1547,7 +1570,7 @@ using namespace vision_output_combine_bwd_detail;
 
 namespace vision_output_combine_bwd_detail {
 
-template <bool HAS_PERM, bool BIDIR>
+template <bool HAS_PERM, bool BIDIR, bool RECONSTRUCT_OUT_TOK = false>
 inline void launch_vision_out_norm_swiglu_merge_bwd(
     const cutlass::half_t* p_go,
     const cutlass::half_t* p_oraw,
@@ -1561,6 +1584,7 @@ inline void launch_vision_out_norm_swiglu_merge_bwd(
     cutlass::half_t*       p_dO_raw,
     cutlass::half_t*       p_dproj,
     float*                 p_dow_f32,
+    cutlass::half_t*       p_out_tok_out,
     int64_t num_q_heads,
     int64_t num_chunks_orig,
     int64_t total_L,
@@ -1589,13 +1613,97 @@ inline void launch_vision_out_norm_swiglu_merge_bwd(
     dim3 grid(static_cast<unsigned int>(num_chunks_orig), static_cast<unsigned int>(num_q_heads));
     dim3 block(NUM_THREADS);
     kernel_vision_out_norm_swiglu_merge_bwd<
-        Element, NUM_THREADS, CHUNK_CONST, DV_CONST, HAS_PERM, BIDIR, TiledCopyHalf, RowCopy64Half
+        Element, NUM_THREADS, CHUNK_CONST, DV_CONST, HAS_PERM, BIDIR, RECONSTRUCT_OUT_TOK,
+        TiledCopyHalf, RowCopy64Half
     ><<<grid, block, 0, stream>>>(
         p_go, p_oraw, p_rstd, p_proj, p_ow, p_inv_fwd, p_inv_rev, p_off, p_vlen,
-        p_dO_raw, p_dproj, p_dow_f32, num_q_heads, num_chunks_orig, total_L, N_scan,
+        p_dO_raw, p_dproj, p_dow_f32, p_out_tok_out,
+        num_q_heads, num_chunks_orig, total_L, N_scan,
         total_proj_dim, offset_ogate, merge_scale
     );
     C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+inline void launch_vision_output_combine_core_bwd_kernels(
+    const cutlass::half_t* p_dO_raw,
+    const cutlass::half_t* p_q,
+    const cutlass::half_t* p_k,
+    const float*           p_G,
+    const float*           p_S,
+    const cutlass::half_t* p_R,
+    const int32_t*         p_off,
+    const int32_t*         p_vlen,
+    cutlass::half_t*       p_dq,
+    cutlass::half_t*       p_dk,
+    float*                 p_dk_f32,
+    float*                 p_dG,
+    float*                 p_dS,
+    cutlass::half_t*       p_dR,
+    int64_t num_q_heads,
+    int64_t num_kv_heads,
+    int64_t num_groups,
+    int64_t num_chunks,
+    int64_t N_scan,
+    cudaStream_t stream
+) {
+    constexpr int NUM_THREADS = 128;
+    constexpr int CHUNK_CONST = 64;
+    constexpr int SUB_CONST   = 16;
+    constexpr int DK_CONST    = 64;
+    constexpr int DV_CONST    = 64;
+
+    using Element     = cutlass::half_t;
+    using MMAAtom     = MMA_Atom<SM75_16x8x8_F32F16F16F32_TN>;
+    using TiledMMA16  = TiledMMA<MMAAtom, Layout<Shape<_1, _2, _1>, Stride<_1, _1, _2>>>;
+    using TiledMMA141 = TiledMMA<MMAAtom, Layout<Shape<_1, _4, _1>, Stride<_1, _1, _4>>>;
+    using TiledMMA221 = TiledMMA<MMAAtom, Layout<Shape<_2, _2, _1>, Stride<_1, _2, _4>>>;
+
+    using S2RCopyAtomA_KM  = Copy_Atom<SM75_U32x2_LDSM_N, Element>;
+    using S2RCopyAtomB_KM  = Copy_Atom<SM75_U32x1_LDSM_N, Element>;
+    using S2RCopyAtomA_MNM = Copy_Atom<SM75_U16x4_LDSM_T, Element>;
+    using S2RCopyAtomB_MNM = Copy_Atom<SM75_U16x2_LDSM_T, Element>;
+
+    using TiledCopyHalf = decltype(make_tiled_copy(
+        Copy_Atom<UniversalCopy<uint4>, Element>{},
+        Layout<Shape<_16, _8>, Stride<_8, _1>>{},
+        Layout<Shape<_1, _8>, Stride<_8, _1>>{}
+    ));
+    using TiledCopyFloat = decltype(make_tiled_copy(
+        Copy_Atom<UniversalCopy<uint4>, float>{},
+        Layout<Shape<_16, _8>, Stride<_8, _1>>{},
+        Layout<Shape<_1, _8>, Stride<_8, _1>>{}
+    ));
+
+    dim3 grid(static_cast<unsigned int>(num_chunks), static_cast<unsigned int>(num_kv_heads));
+    dim3 block(NUM_THREADS);
+
+    {
+        kernel_vision_output_combine_dR_dS_dQinter_bwd<
+            Element, NUM_THREADS, CHUNK_CONST, SUB_CONST, DK_CONST, DV_CONST,
+            MMAAtom, TiledMMA16, TiledMMA221,
+            S2RCopyAtomA_KM, S2RCopyAtomB_KM, S2RCopyAtomA_MNM, S2RCopyAtomB_MNM,
+            TiledCopyHalf, TiledCopyFloat
+        ><<<grid, block, 0, stream>>>(
+            p_dO_raw, p_q, p_k, p_G, p_S, p_off, p_vlen,
+            p_dq, p_dG, p_dS, p_dR,
+            num_q_heads, num_kv_heads, num_groups, num_chunks, N_scan
+        );
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+
+    {
+        kernel_vision_output_combine_intra_dqk_bwd<
+            Element, NUM_THREADS, CHUNK_CONST, SUB_CONST, DK_CONST, DV_CONST,
+            MMAAtom, TiledMMA141, TiledMMA221,
+            S2RCopyAtomA_KM, S2RCopyAtomB_KM, S2RCopyAtomA_MNM, S2RCopyAtomB_MNM,
+            TiledCopyHalf, TiledCopyFloat
+        ><<<grid, block, 0, stream>>>(
+            p_dO_raw, p_R, p_q, p_k, p_G, p_off, p_vlen,
+            p_dq, p_dk, p_dk_f32, p_dG,
+            num_q_heads, num_kv_heads, num_groups, num_chunks, N_scan
+        );
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
 }
 
 } // namespace vision_output_combine_bwd_detail
@@ -1752,33 +1860,7 @@ vision_output_combine_bwd(
     bool dp_aligned = is_aligned16(d_proj_inout);
     at::Tensor d_proj_work = dp_aligned ? d_proj_inout : d_proj_inout.clone();
 
-    constexpr int NUM_THREADS = 128;
-    constexpr int CHUNK_CONST = 64;
-    constexpr int SUB_CONST   = 16;
-    constexpr int DK_CONST    = 64;
-    constexpr int DV_CONST    = 64;
-
-    using Element     = cutlass::half_t;
-    using MMAAtom     = MMA_Atom<SM75_16x8x8_F32F16F16F32_TN>;
-    using TiledMMA16  = TiledMMA<MMAAtom, Layout<Shape<_1, _2, _1>, Stride<_1, _1, _2>>>;
-    using TiledMMA141 = TiledMMA<MMAAtom, Layout<Shape<_1, _4, _1>, Stride<_1, _1, _4>>>;
-    using TiledMMA221 = TiledMMA<MMAAtom, Layout<Shape<_2, _2, _1>, Stride<_1, _2, _4>>>;
-
-    using S2RCopyAtomA_KM  = Copy_Atom<SM75_U32x2_LDSM_N, Element>;
-    using S2RCopyAtomB_KM  = Copy_Atom<SM75_U32x1_LDSM_N, Element>;
-    using S2RCopyAtomA_MNM = Copy_Atom<SM75_U16x4_LDSM_T, Element>;
-    using S2RCopyAtomB_MNM = Copy_Atom<SM75_U16x2_LDSM_T, Element>;
-
-    using TiledCopyHalf = decltype(make_tiled_copy(
-        Copy_Atom<UniversalCopy<uint4>, Element>{},
-        Layout<Shape<_16, _8>, Stride<_8, _1>>{},
-        Layout<Shape<_1, _8>, Stride<_8, _1>>{}
-    ));
-    using TiledCopyFloat = decltype(make_tiled_copy(
-        Copy_Atom<UniversalCopy<uint4>, float>{},
-        Layout<Shape<_16, _8>, Stride<_8, _1>>{},
-        Layout<Shape<_1, _8>, Stride<_8, _1>>{}
-    ));
+    using Element = cutlass::half_t;
 
     const Element* p_go      = reinterpret_cast<const Element*>(go_a.data_ptr<at::Half>());
     const Element* p_oraw    = reinterpret_cast<const Element*>(oraw_a.data_ptr<at::Half>());
@@ -1811,58 +1893,31 @@ vision_output_combine_bwd(
 
     // 1. Kernel 1: Raster RMSNorm * SiLU(o_gate) merge VJP -> dO_raw, d_o_norm_w, and d_proj[o_gate]
     if (!has_perm) {
-        launch_vision_out_norm_swiglu_merge_bwd<false, false>(
+        launch_vision_out_norm_swiglu_merge_bwd<false, false, false>(
             p_go, p_oraw, p_rstd, p_proj, p_ow, p_inv_fwd, p_inv_rev, p_off, p_vlen,
-            p_dO_raw, p_dproj, p_dow_f32, num_q_heads, num_chunks_orig, total_L, N_scan,
+            p_dO_raw, p_dproj, p_dow_f32, nullptr, num_q_heads, num_chunks_orig, total_L, N_scan,
             total_proj_dim, offset_ogate, merge_scale_f, stream
         );
     } else if (!bidirectional) {
-        launch_vision_out_norm_swiglu_merge_bwd<true, false>(
+        launch_vision_out_norm_swiglu_merge_bwd<true, false, false>(
             p_go, p_oraw, p_rstd, p_proj, p_ow, p_inv_fwd, p_inv_rev, p_off, p_vlen,
-            p_dO_raw, p_dproj, p_dow_f32, num_q_heads, num_chunks_orig, total_L, N_scan,
+            p_dO_raw, p_dproj, p_dow_f32, nullptr, num_q_heads, num_chunks_orig, total_L, N_scan,
             total_proj_dim, offset_ogate, merge_scale_f, stream
         );
     } else {
-        launch_vision_out_norm_swiglu_merge_bwd<true, true>(
+        launch_vision_out_norm_swiglu_merge_bwd<true, true, false>(
             p_go, p_oraw, p_rstd, p_proj, p_ow, p_inv_fwd, p_inv_rev, p_off, p_vlen,
-            p_dO_raw, p_dproj, p_dow_f32, num_q_heads, num_chunks_orig, total_L, N_scan,
+            p_dO_raw, p_dproj, p_dow_f32, nullptr, num_q_heads, num_chunks_orig, total_L, N_scan,
             total_proj_dim, offset_ogate, merge_scale_f, stream
         );
     }
 
-    // 2. Kernel 2: Inter-chunk gradients (dQ_inter, dG_inter, dS_out) & dR_out
-    {
-        dim3 grid(static_cast<unsigned int>(num_chunks), static_cast<unsigned int>(num_kv_heads));
-        dim3 block(NUM_THREADS);
-        kernel_vision_output_combine_dR_dS_dQinter_bwd<
-            Element, NUM_THREADS, CHUNK_CONST, SUB_CONST, DK_CONST, DV_CONST,
-            MMAAtom, TiledMMA16, TiledMMA221,
-            S2RCopyAtomA_KM, S2RCopyAtomB_KM, S2RCopyAtomA_MNM, S2RCopyAtomB_MNM,
-            TiledCopyHalf, TiledCopyFloat
-        ><<<grid, block, 0, stream>>>(
-            p_dO_raw, p_q, p_k, p_G, p_S, p_off, p_vlen,
-            p_dq, p_dG, p_dS, p_dR,
-            num_q_heads, num_kv_heads, num_groups, num_chunks, N_scan
-        );
-        C10_CUDA_KERNEL_LAUNCH_CHECK();
-    }
-
-    // 3. Kernel 3: Intra-chunk gradients (dQ_intra, dK_intra, dG_intra)
-    {
-        dim3 grid(static_cast<unsigned int>(num_chunks), static_cast<unsigned int>(num_kv_heads));
-        dim3 block(NUM_THREADS);
-        kernel_vision_output_combine_intra_dqk_bwd<
-            Element, NUM_THREADS, CHUNK_CONST, SUB_CONST, DK_CONST, DV_CONST,
-            MMAAtom, TiledMMA141, TiledMMA221,
-            S2RCopyAtomA_KM, S2RCopyAtomB_KM, S2RCopyAtomA_MNM, S2RCopyAtomB_MNM,
-            TiledCopyHalf, TiledCopyFloat
-        ><<<grid, block, 0, stream>>>(
-            p_dO_raw, p_R, p_q, p_k, p_G, p_off, p_vlen,
-            p_dq, p_dk, p_dk_f32, p_dG,
-            num_q_heads, num_kv_heads, num_groups, num_chunks, N_scan
-        );
-        C10_CUDA_KERNEL_LAUNCH_CHECK();
-    }
+    // 2. Kernels 2 & 3: Inter-chunk and intra-chunk gradients
+    launch_vision_output_combine_core_bwd_kernels(
+        p_dO_raw, p_q, p_k, p_G, p_S, p_R, p_off, p_vlen,
+        p_dq, p_dk, p_dk_f32, p_dG, p_dS, p_dR,
+        num_q_heads, num_kv_heads, num_groups, num_chunks, N_scan, stream
+    );
 
     if (!dp_aligned) {
         int64_t ogate_cols = num_q_heads * d_v;
@@ -1879,4 +1934,269 @@ vision_output_combine_bwd(
     d_o_norm_w_fp32.reset();
 
     return std::make_tuple(dq_h, dk_ext, dG_ext, dR_out, dS_out, d_o_norm_weight, d_proj_inout);
+}
+
+// In-place Kernel 1 VJP: O_raw -> dO_raw, o_gate -> d_o_gate, grad_out_tok -> out_tok (if reconstruct_out_tok).
+// Outputs: (dO_raw_alias, d_o_gate_alias, out_tok_alias, d_o_norm_weight)
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor>
+vision_out_norm_swiglu_bwd_inplace(
+    at::Tensor& grad_out_tok_inout,
+    at::Tensor& O_raw_inout,
+    const at::Tensor& o_rstd,
+    at::Tensor& o_gate_inout,
+    const at::Tensor& o_norm_weight,
+    const at::Tensor& inv_perm_fwd,
+    const std::optional<at::Tensor>& inv_perm_rev,
+    const at::Tensor& cu_seq_lens_scan,
+    int64_t total_L,
+    int64_t num_q_heads,
+    int64_t d_v,
+    int64_t chunk_size,
+    double bidir_merge_scale,
+    bool has_perm,
+    bool bidirectional,
+    bool reconstruct_out_tok
+) {
+    TORCH_CHECK(d_v == 64 && chunk_size == 64, "d_v and chunk_size must be 64");
+    TORCH_CHECK(num_q_heads > 0, "num_q_heads must be positive");
+    TORCH_CHECK(total_L >= 0, "total_L must be non-negative");
+    if (bidirectional) {
+        TORCH_CHECK(has_perm, "bidirectional mode requires has_perm=true");
+        TORCH_CHECK(inv_perm_rev.has_value(), "inv_perm_rev must be provided when bidirectional=true");
+    }
+
+    TORCH_CHECK(grad_out_tok_inout.is_cuda(), "grad_out_tok_inout must be a CUDA tensor");
+    const c10::cuda::CUDAGuard device_guard(grad_out_tok_inout.device());
+
+    auto check_t = [&](const at::Tensor& t, const char* name, int64_t expected_dim, at::ScalarType dtype) {
+        TORCH_CHECK(t.is_cuda() && t.device() == grad_out_tok_inout.device(), name, " must be on the same CUDA device");
+        TORCH_CHECK(t.scalar_type() == dtype, name, " dtype mismatch");
+        TORCH_CHECK(t.dim() == expected_dim && t.is_contiguous(), name, " must be contiguous with expected rank");
+    };
+
+    check_t(grad_out_tok_inout, "grad_out_tok_inout", 2, at::ScalarType::Half);
+    check_t(O_raw_inout,        "O_raw_inout",        3, at::ScalarType::Half);
+    check_t(o_rstd,             "o_rstd",             2, at::ScalarType::Float);
+    check_t(o_gate_inout,       "o_gate_inout",       2, at::ScalarType::Half);
+    check_t(o_norm_weight,      "o_norm_weight",      1, at::ScalarType::Half);
+
+    TORCH_CHECK(cu_seq_lens_scan.is_cuda() && cu_seq_lens_scan.device() == grad_out_tok_inout.device() &&
+                cu_seq_lens_scan.dim() == 1 && cu_seq_lens_scan.size(0) >= 1,
+                "cu_seq_lens_scan must be a 1D CUDA tensor with size >= 1");
+    TORCH_CHECK(cu_seq_lens_scan.scalar_type() == at::ScalarType::Int ||
+                cu_seq_lens_scan.scalar_type() == at::ScalarType::Long,
+                "cu_seq_lens_scan must be int32 or int64");
+
+    int64_t D_out      = num_q_heads * d_v;
+    int64_t expected_N = bidirectional ? (2 * total_L) : total_L;
+    int64_t N_scan     = O_raw_inout.size(1);
+
+    TORCH_CHECK(N_scan == expected_N, "O_raw_inout sequence length mismatch against total_L");
+    TORCH_CHECK(grad_out_tok_inout.size(0) == total_L && grad_out_tok_inout.size(1) == D_out,
+                "grad_out_tok_inout shape mismatch");
+    TORCH_CHECK(O_raw_inout.size(0) == num_q_heads && O_raw_inout.size(2) == d_v, "O_raw_inout shape mismatch");
+    TORCH_CHECK(o_rstd.size(0) == num_q_heads && o_rstd.size(1) == N_scan, "o_rstd shape mismatch");
+    TORCH_CHECK(o_gate_inout.size(0) == total_L && o_gate_inout.size(1) == D_out, "o_gate_inout shape mismatch");
+    TORCH_CHECK(o_norm_weight.size(0) == d_v, "o_norm_weight shape mismatch");
+
+    if (has_perm) {
+        check_t(inv_perm_fwd, "inv_perm_fwd", 1, at::ScalarType::Int);
+        TORCH_CHECK(inv_perm_fwd.size(0) == total_L, "inv_perm_fwd length mismatch");
+        if (bidirectional) {
+            check_t(*inv_perm_rev, "inv_perm_rev", 1, at::ScalarType::Int);
+            TORCH_CHECK(inv_perm_rev->size(0) == total_L, "inv_perm_rev length mismatch");
+        }
+    }
+
+    at::Tensor cu_scan_i32 = (cu_seq_lens_scan.scalar_type() == at::ScalarType::Int && cu_seq_lens_scan.is_contiguous())
+        ? cu_seq_lens_scan
+        : cu_seq_lens_scan.to(at::kInt).contiguous();
+    VisionVarlenChunkMeta meta = compute_vision_varlen_chunk_metadata(cu_scan_i32, chunk_size);
+    if (bidirectional) {
+        TORCH_CHECK((cu_scan_i32.size(0) - 1) % 2 == 0 && (meta.num_chunks % 2) == 0,
+                    "cu_seq_lens_scan must contain symmetric 2B sequences when bidirectional=true");
+    }
+
+    auto h_opts = grad_out_tok_inout.options();
+    auto f_opts = o_rstd.options();
+
+    if (meta.num_chunks <= 0 || total_L == 0 || N_scan == 0) {
+        return std::make_tuple(O_raw_inout, o_gate_inout, grad_out_tok_inout, at::zeros({d_v}, h_opts));
+    }
+
+    bool go_aligned    = is_aligned16(grad_out_tok_inout);
+    bool oraw_aligned  = is_aligned16(O_raw_inout);
+    bool ogate_aligned = is_aligned16(o_gate_inout);
+
+    at::Tensor go_work    = go_aligned    ? grad_out_tok_inout : grad_out_tok_inout.clone();
+    at::Tensor oraw_work  = oraw_aligned  ? O_raw_inout        : O_raw_inout.clone();
+    at::Tensor ogate_work = ogate_aligned ? o_gate_inout       : o_gate_inout.clone();
+    at::Tensor rstd_a     = ensure_aligned16(o_rstd);
+    at::Tensor ow_a       = ensure_aligned16(o_norm_weight);
+    at::Tensor d_o_norm_w_fp32 = torch::zeros({d_v}, f_opts);
+
+    using Element = cutlass::half_t;
+    auto* p_go       = reinterpret_cast<Element*>(go_work.data_ptr<at::Half>());
+    auto* p_oraw     = reinterpret_cast<Element*>(oraw_work.data_ptr<at::Half>());
+    auto* p_ogate    = reinterpret_cast<Element*>(ogate_work.data_ptr<at::Half>());
+    const float*   p_rstd    = rstd_a.data_ptr<float>();
+    const Element* p_ow      = reinterpret_cast<const Element*>(ow_a.data_ptr<at::Half>());
+    const int32_t* p_inv_fwd = has_perm ? inv_perm_fwd.data_ptr<int32_t>() : nullptr;
+    const int32_t* p_inv_rev = (has_perm && bidirectional) ? inv_perm_rev->data_ptr<int32_t>() : nullptr;
+    const int32_t* p_off     = meta.chunk_offsets.data_ptr<int32_t>();
+    const int32_t* p_vlen    = meta.chunk_valid_lens.data_ptr<int32_t>();
+    float* p_dow_f32         = d_o_norm_w_fp32.data_ptr<float>();
+
+    int64_t num_chunks_orig = bidirectional ? (meta.num_chunks / 2) : meta.num_chunks;
+    float   merge_scale_f   = static_cast<float>(bidir_merge_scale);
+    cudaStream_t stream     = at::cuda::getCurrentCUDAStream().stream();
+
+    int k1_flags = (reconstruct_out_tok ? 4 : 0) | (has_perm ? 2 : 0) | (bidirectional ? 1 : 0);
+    Element* p_out_tok_out = reconstruct_out_tok ? p_go : nullptr;
+    switch (k1_flags) {
+        case 0: launch_vision_out_norm_swiglu_merge_bwd<false, false, false>(p_go, p_oraw, p_rstd, p_ogate, p_ow, p_inv_fwd, p_inv_rev, p_off, p_vlen, p_oraw, p_ogate, p_dow_f32, p_out_tok_out, num_q_heads, num_chunks_orig, total_L, N_scan, D_out, 0, merge_scale_f, stream); break;
+        case 2: launch_vision_out_norm_swiglu_merge_bwd<true,  false, false>(p_go, p_oraw, p_rstd, p_ogate, p_ow, p_inv_fwd, p_inv_rev, p_off, p_vlen, p_oraw, p_ogate, p_dow_f32, p_out_tok_out, num_q_heads, num_chunks_orig, total_L, N_scan, D_out, 0, merge_scale_f, stream); break;
+        case 3: launch_vision_out_norm_swiglu_merge_bwd<true,  true,  false>(p_go, p_oraw, p_rstd, p_ogate, p_ow, p_inv_fwd, p_inv_rev, p_off, p_vlen, p_oraw, p_ogate, p_dow_f32, p_out_tok_out, num_q_heads, num_chunks_orig, total_L, N_scan, D_out, 0, merge_scale_f, stream); break;
+        case 4: launch_vision_out_norm_swiglu_merge_bwd<false, false, true >(p_go, p_oraw, p_rstd, p_ogate, p_ow, p_inv_fwd, p_inv_rev, p_off, p_vlen, p_oraw, p_ogate, p_dow_f32, p_out_tok_out, num_q_heads, num_chunks_orig, total_L, N_scan, D_out, 0, merge_scale_f, stream); break;
+        case 6: launch_vision_out_norm_swiglu_merge_bwd<true,  false, true >(p_go, p_oraw, p_rstd, p_ogate, p_ow, p_inv_fwd, p_inv_rev, p_off, p_vlen, p_oraw, p_ogate, p_dow_f32, p_out_tok_out, num_q_heads, num_chunks_orig, total_L, N_scan, D_out, 0, merge_scale_f, stream); break;
+        case 7: launch_vision_out_norm_swiglu_merge_bwd<true,  true,  true >(p_go, p_oraw, p_rstd, p_ogate, p_ow, p_inv_fwd, p_inv_rev, p_off, p_vlen, p_oraw, p_ogate, p_dow_f32, p_out_tok_out, num_q_heads, num_chunks_orig, total_L, N_scan, D_out, 0, merge_scale_f, stream); break;
+        default: TORCH_CHECK(false, "Unsupported flag combination in vision_out_norm_swiglu_bwd_inplace");
+    }
+
+    if (!oraw_aligned) {
+        O_raw_inout.copy_(oraw_work);
+    }
+    if (!ogate_aligned) {
+        o_gate_inout.copy_(ogate_work);
+    }
+    if (reconstruct_out_tok && !go_aligned) {
+        grad_out_tok_inout.copy_(go_work);
+    }
+
+    at::Tensor d_o_norm_weight = d_o_norm_w_fp32.to(at::kHalf);
+    d_o_norm_w_fp32.reset();
+
+    return std::make_tuple(O_raw_inout, o_gate_inout, grad_out_tok_inout, d_o_norm_weight);
+}
+
+// Kernels 2 & 3 only: core scan/intra backward on full scan or single-image slice.
+// Outputs: (dq_h, dk_ext, dG_ext [FP32], dR_out, dS_out [FP32])
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>
+vision_output_combine_core_bwd(
+    const at::Tensor& dO_raw,
+    const at::Tensor& q_h,
+    const at::Tensor& k_h,
+    const at::Tensor& G_log2_h,
+    const at::Tensor& S_list,
+    const at::Tensor& R_list,
+    const at::Tensor& cu_seq_lens_scan,
+    int64_t num_q_heads,
+    int64_t num_kv_heads,
+    int64_t d_k,
+    int64_t d_v,
+    int64_t chunk_size
+) {
+    TORCH_CHECK(d_k == 64 && d_v == 64 && chunk_size == 64, "d_k, d_v, and chunk_size must be 64");
+    TORCH_CHECK(num_kv_heads > 0 && num_q_heads > 0 && (num_q_heads % num_kv_heads == 0),
+                "num_q_heads must be positive and divisible by num_kv_heads");
+
+    TORCH_CHECK(dO_raw.is_cuda(), "dO_raw must be a CUDA tensor");
+    const c10::cuda::CUDAGuard device_guard(dO_raw.device());
+
+    auto check_t = [&](const at::Tensor& t, const char* name, int64_t expected_dim, at::ScalarType dtype) {
+        TORCH_CHECK(t.is_cuda() && t.device() == dO_raw.device(), name, " must be on the same CUDA device");
+        TORCH_CHECK(t.scalar_type() == dtype, name, " dtype mismatch");
+        TORCH_CHECK(t.dim() == expected_dim && t.is_contiguous(), name, " must be contiguous with expected rank");
+    };
+
+    check_t(dO_raw,   "dO_raw",   3, at::ScalarType::Half);
+    check_t(q_h,      "q_h",      3, at::ScalarType::Half);
+    check_t(k_h,      "k_h",      3, at::ScalarType::Half);
+    check_t(G_log2_h, "G_log2_h", 3, at::ScalarType::Float);
+    check_t(S_list,   "S_list",   4, at::ScalarType::Float);
+    check_t(R_list,   "R_list",   4, at::ScalarType::Half);
+
+    TORCH_CHECK(cu_seq_lens_scan.is_cuda() && cu_seq_lens_scan.device() == dO_raw.device() &&
+                cu_seq_lens_scan.dim() == 1 && cu_seq_lens_scan.size(0) >= 1,
+                "cu_seq_lens_scan must be a 1D CUDA tensor with size >= 1");
+    TORCH_CHECK(cu_seq_lens_scan.scalar_type() == at::ScalarType::Int ||
+                cu_seq_lens_scan.scalar_type() == at::ScalarType::Long,
+                "cu_seq_lens_scan must be int32 or int64");
+
+    at::Tensor cu_scan_i32 = (cu_seq_lens_scan.scalar_type() == at::ScalarType::Int && cu_seq_lens_scan.is_contiguous())
+        ? cu_seq_lens_scan
+        : cu_seq_lens_scan.to(at::kInt).contiguous();
+    VisionVarlenChunkMeta meta = compute_vision_varlen_chunk_metadata(cu_scan_i32, chunk_size);
+
+    int64_t N_scan     = q_h.size(1);
+    int64_t num_chunks = meta.num_chunks;
+    int64_t num_groups = num_q_heads / num_kv_heads;
+
+    TORCH_CHECK(dO_raw.size(0) == num_q_heads && dO_raw.size(1) == N_scan && dO_raw.size(2) == d_v, "dO_raw shape mismatch");
+    TORCH_CHECK(q_h.size(0) == num_q_heads && q_h.size(2) == d_k, "q_h shape mismatch");
+    TORCH_CHECK(k_h.size(0) == num_kv_heads && k_h.size(1) == N_scan && k_h.size(2) == d_k, "k_h shape mismatch");
+    TORCH_CHECK(G_log2_h.size(0) == num_kv_heads && G_log2_h.size(1) == N_scan && G_log2_h.size(2) == d_k,
+                "G_log2_h shape mismatch");
+    TORCH_CHECK(S_list.size(0) == num_kv_heads && S_list.size(1) == num_chunks &&
+                S_list.size(2) == d_v && S_list.size(3) == d_k, "S_list shape mismatch");
+    TORCH_CHECK(R_list.size(0) == num_kv_heads && R_list.size(1) == num_chunks &&
+                R_list.size(2) == chunk_size && R_list.size(3) == d_v, "R_list shape mismatch");
+
+    auto h_opts = dO_raw.options();
+    auto f_opts = G_log2_h.options();
+
+    if (num_chunks <= 0 || N_scan == 0) {
+        at::Tensor dq_h   = at::empty({num_q_heads,  N_scan, d_k}, h_opts);
+        at::Tensor dk_ext = at::zeros({num_kv_heads, N_scan, d_k}, h_opts);
+        at::Tensor dG_ext = at::zeros({num_kv_heads, N_scan, d_k}, f_opts);
+        at::Tensor dR_out = at::empty({num_kv_heads, num_chunks, chunk_size, d_v}, h_opts);
+        at::Tensor dS_out = at::empty({num_kv_heads, num_chunks, d_v, d_k}, f_opts);
+        return std::make_tuple(dq_h, dk_ext, dG_ext, dR_out, dS_out);
+    }
+
+    at::Tensor dq_h    = torch::empty({num_q_heads,  N_scan, d_k}, h_opts);
+    at::Tensor dk_ext  = torch::zeros({num_kv_heads, N_scan, d_k}, h_opts);
+    at::Tensor dG_ext  = torch::zeros({num_kv_heads, N_scan, d_k}, f_opts);
+    at::Tensor dR_out  = torch::empty({num_kv_heads, num_chunks, chunk_size, d_v}, h_opts);
+    at::Tensor dS_out  = torch::empty({num_kv_heads, num_chunks, d_v, d_k}, f_opts);
+    at::Tensor dk_fp32 = (num_groups > 1)
+        ? torch::empty({num_kv_heads, N_scan, d_k}, f_opts)
+        : at::Tensor();
+
+    at::Tensor doraw_a = ensure_aligned16(dO_raw);
+    at::Tensor q_a     = ensure_aligned16(q_h);
+    at::Tensor k_a     = ensure_aligned16(k_h);
+    at::Tensor G_a     = ensure_aligned16(G_log2_h);
+    at::Tensor S_a     = ensure_aligned16(S_list);
+    at::Tensor R_a     = ensure_aligned16(R_list);
+
+    using Element = cutlass::half_t;
+    const Element* p_dO_raw = reinterpret_cast<const Element*>(doraw_a.data_ptr<at::Half>());
+    const Element* p_q      = reinterpret_cast<const Element*>(q_a.data_ptr<at::Half>());
+    const Element* p_k      = reinterpret_cast<const Element*>(k_a.data_ptr<at::Half>());
+    const float*   p_G      = G_a.data_ptr<float>();
+    const float*   p_S      = S_a.data_ptr<float>();
+    const Element* p_R      = reinterpret_cast<const Element*>(R_a.data_ptr<at::Half>());
+    const int32_t* p_off    = meta.chunk_offsets.data_ptr<int32_t>();
+    const int32_t* p_vlen   = meta.chunk_valid_lens.data_ptr<int32_t>();
+
+    Element* p_dq     = reinterpret_cast<Element*>(dq_h.data_ptr<at::Half>());
+    Element* p_dk     = reinterpret_cast<Element*>(dk_ext.data_ptr<at::Half>());
+    float*   p_dk_f32 = (num_groups > 1) ? dk_fp32.data_ptr<float>() : nullptr;
+    float*   p_dG     = dG_ext.data_ptr<float>();
+    float*   p_dS     = dS_out.data_ptr<float>();
+    Element* p_dR     = reinterpret_cast<Element*>(dR_out.data_ptr<at::Half>());
+
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    launch_vision_output_combine_core_bwd_kernels(
+        p_dO_raw, p_q, p_k, p_G, p_S, p_R, p_off, p_vlen,
+        p_dq, p_dk, p_dk_f32, p_dG, p_dS, p_dR,
+        num_q_heads, num_kv_heads, num_groups, num_chunks, N_scan, stream
+    );
+
+    if (dk_fp32.defined()) {
+        dk_fp32.reset();
+    }
+
+    return std::make_tuple(dq_h, dk_ext, dG_ext, dR_out, dS_out);
 }

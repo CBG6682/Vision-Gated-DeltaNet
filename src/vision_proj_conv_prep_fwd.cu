@@ -877,3 +877,226 @@ vision_proj_conv_prep_fwd(
 
     return std::make_tuple(q_h, k_h, v_h, b_eff_h, w_h, G_log2_h, q_inv_norm, k_inv_norm);
 }
+
+// Outputs: (q_h, k_h, v_h, q_inv_norm, k_inv_norm)
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>
+vision_conv_act_l2_fwd(
+    const at::Tensor& x_qkv,
+    const at::Tensor& conv_weight,
+    const at::Tensor& perm_scan,
+    const at::Tensor& cu_seq_lens_scan,
+    int64_t num_q_heads,
+    int64_t num_kv_heads,
+    int64_t d_k,
+    int64_t d_v,
+    int64_t conv_size,
+    int64_t chunk_size,
+    double scale,
+    bool is_training,
+    bool has_perm
+) {
+    c10::cuda::CUDAGuard device_guard(x_qkv.device());
+
+    TORCH_CHECK(d_k == 64 && d_v == 64, "d_k and d_v must be 64");
+    TORCH_CHECK(conv_size == 4, "conv_size must be 4");
+    TORCH_CHECK(chunk_size == 64, "chunk_size must be 64");
+    TORCH_CHECK(num_kv_heads > 0 && num_q_heads > 0 && (num_q_heads % num_kv_heads == 0),
+                "num_q_heads must be positive and divisible by num_kv_heads");
+
+    int64_t D_qkv = num_q_heads * d_k + num_kv_heads * d_k + num_kv_heads * d_v;
+
+    TORCH_CHECK(x_qkv.is_cuda() && x_qkv.scalar_type() == at::ScalarType::Half, "x_qkv must be CUDA float16");
+    TORCH_CHECK(x_qkv.dim() == 2 && x_qkv.is_contiguous(), "x_qkv must be contiguous 2D");
+    TORCH_CHECK(x_qkv.size(1) == D_qkv, "x_qkv column dimension mismatch");
+
+    TORCH_CHECK(conv_weight.is_cuda() && conv_weight.scalar_type() == at::ScalarType::Half,
+                "conv_weight must be CUDA float16");
+    TORCH_CHECK(conv_weight.dim() == 2 && conv_weight.is_contiguous(), "conv_weight must be contiguous 2D");
+    TORCH_CHECK(conv_weight.size(0) == conv_size && conv_weight.size(1) == D_qkv, "conv_weight shape mismatch");
+
+    TORCH_CHECK(cu_seq_lens_scan.is_cuda() && cu_seq_lens_scan.dim() == 1 && cu_seq_lens_scan.size(0) >= 1,
+                "cu_seq_lens_scan must be a 1D CUDA tensor with size >= 1");
+    TORCH_CHECK(cu_seq_lens_scan.scalar_type() == at::ScalarType::Int ||
+                cu_seq_lens_scan.scalar_type() == at::ScalarType::Long,
+                "cu_seq_lens_scan must be int32 or int64");
+
+    int64_t total_L = x_qkv.size(0);
+    int64_t N_scan  = total_L;
+    if (has_perm) {
+        TORCH_CHECK(perm_scan.is_cuda() && perm_scan.scalar_type() == at::ScalarType::Int,
+                    "perm_scan must be CUDA int32");
+        TORCH_CHECK(perm_scan.dim() == 1 && perm_scan.is_contiguous(), "perm_scan must be contiguous 1D");
+        N_scan = perm_scan.size(0);
+        TORCH_CHECK(N_scan == 0 || total_L > 0, "perm_scan must be empty when x_qkv is empty");
+    }
+
+    at::Tensor cu_scan_i32 = (cu_seq_lens_scan.scalar_type() == at::ScalarType::Int && cu_seq_lens_scan.is_contiguous())
+        ? cu_seq_lens_scan
+        : cu_seq_lens_scan.to(at::kInt).contiguous();
+    VisionVarlenChunkMeta meta = compute_vision_varlen_chunk_metadata(cu_scan_i32, chunk_size);
+
+    auto h_opts = x_qkv.options();
+    auto f_opts = x_qkv.options().dtype(at::kFloat);
+
+    at::Tensor q_h        = torch::empty({num_q_heads,  N_scan, d_k}, h_opts);
+    at::Tensor k_h        = torch::empty({num_kv_heads, N_scan, d_k}, h_opts);
+    at::Tensor v_h        = torch::empty({num_kv_heads, N_scan, d_v}, h_opts);
+    at::Tensor q_inv_norm = is_training ? torch::empty({num_q_heads,  N_scan}, f_opts) : at::empty({0}, f_opts);
+    at::Tensor k_inv_norm = is_training ? torch::empty({num_kv_heads, N_scan}, f_opts) : at::empty({0}, f_opts);
+
+    if (total_L == 0 || N_scan == 0 || meta.num_chunks == 0) {
+        return std::make_tuple(q_h, k_h, v_h, q_inv_norm, k_inv_norm);
+    }
+
+    at::Tensor x_qkv_a  = ensure_aligned16(x_qkv);
+    at::Tensor conv_w_a = ensure_aligned16(conv_weight);
+    at::Tensor perm_a   = has_perm ? perm_scan : at::Tensor();
+
+    {
+        cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+        const auto* xqkv_ptr    = reinterpret_cast<const cutlass::half_t*>(x_qkv_a.data_ptr<at::Half>());
+        const auto* conv_w_ptr  = reinterpret_cast<const cutlass::half_t*>(conv_w_a.data_ptr<at::Half>());
+        const int32_t* perm_ptr = has_perm ? perm_a.data_ptr<int32_t>() : nullptr;
+
+        auto* q_h_ptr      = reinterpret_cast<cutlass::half_t*>(q_h.data_ptr<at::Half>());
+        auto* k_h_ptr      = reinterpret_cast<cutlass::half_t*>(k_h.data_ptr<at::Half>());
+        auto* v_h_ptr      = reinterpret_cast<cutlass::half_t*>(v_h.data_ptr<at::Half>());
+        float* q_inorm_ptr = is_training ? q_inv_norm.data_ptr<float>() : nullptr;
+        float* k_inorm_ptr = is_training ? k_inv_norm.data_ptr<float>() : nullptr;
+
+        const int32_t* c_off  = meta.chunk_offsets.data_ptr<int32_t>();
+        const int32_t* c_vlen = meta.chunk_valid_lens.data_ptr<int32_t>();
+        const int32_t* c_loc  = meta.chunk_local_starts.data_ptr<int32_t>();
+
+        int k1_flags = (is_training ? 2 : 0) | (has_perm ? 1 : 0);
+        switch (k1_flags) {
+            case 0: launch_vision_conv_act_l2_perm_fwd<false, false>(xqkv_ptr, conv_w_ptr, perm_ptr, c_off, c_vlen, c_loc, q_h_ptr, k_h_ptr, v_h_ptr, q_inorm_ptr, k_inorm_ptr, D_qkv, D_qkv, num_q_heads, num_kv_heads, N_scan, meta.num_chunks, static_cast<float>(scale), stream); break;
+            case 1: launch_vision_conv_act_l2_perm_fwd<false, true>(xqkv_ptr, conv_w_ptr, perm_ptr, c_off, c_vlen, c_loc, q_h_ptr, k_h_ptr, v_h_ptr, q_inorm_ptr, k_inorm_ptr, D_qkv, D_qkv, num_q_heads, num_kv_heads, N_scan, meta.num_chunks, static_cast<float>(scale), stream); break;
+            case 2: launch_vision_conv_act_l2_perm_fwd<true, false>(xqkv_ptr, conv_w_ptr, perm_ptr, c_off, c_vlen, c_loc, q_h_ptr, k_h_ptr, v_h_ptr, q_inorm_ptr, k_inorm_ptr, D_qkv, D_qkv, num_q_heads, num_kv_heads, N_scan, meta.num_chunks, static_cast<float>(scale), stream); break;
+            case 3: launch_vision_conv_act_l2_perm_fwd<true, true>(xqkv_ptr, conv_w_ptr, perm_ptr, c_off, c_vlen, c_loc, q_h_ptr, k_h_ptr, v_h_ptr, q_inorm_ptr, k_inorm_ptr, D_qkv, D_qkv, num_q_heads, num_kv_heads, N_scan, meta.num_chunks, static_cast<float>(scale), stream); break;
+        }
+    }
+
+    return std::make_tuple(q_h, k_h, v_h, q_inv_norm, k_inv_norm);
+}
+
+// Outputs: (b_eff_h, w_h, G_log2_h [FP32])
+std::tuple<at::Tensor, at::Tensor, at::Tensor>
+vision_gates_decay_fwd(
+    const at::Tensor& x_bwf,
+    const at::Tensor& k_h,
+    const at::Tensor& A_log,
+    const at::Tensor& dt_bias,
+    const at::Tensor& perm_scan,
+    const at::Tensor& cu_seq_lens_scan,
+    int64_t num_kv_heads,
+    int64_t d_k,
+    int64_t d_v,
+    int64_t chunk_size,
+    bool allow_neg_eigval,
+    bool beta_guard,
+    bool has_perm
+) {
+    c10::cuda::CUDAGuard device_guard(x_bwf.device());
+
+    TORCH_CHECK(d_k == 64 && d_v == 64, "d_k and d_v must be 64");
+    TORCH_CHECK(chunk_size == 64, "chunk_size must be 64");
+    TORCH_CHECK(num_kv_heads > 0, "num_kv_heads must be positive");
+
+    int64_t D_k   = num_kv_heads * d_k;
+    int64_t D_v   = num_kv_heads * d_v;
+    int64_t D_bwf = 2 * D_k + D_v;
+
+    TORCH_CHECK(x_bwf.is_cuda() && x_bwf.scalar_type() == at::ScalarType::Half, "x_bwf must be CUDA float16");
+    TORCH_CHECK(x_bwf.dim() == 2 && x_bwf.is_contiguous(), "x_bwf must be contiguous 2D");
+    TORCH_CHECK(x_bwf.size(1) == D_bwf, "x_bwf column dimension mismatch");
+
+    TORCH_CHECK(A_log.is_cuda() && A_log.scalar_type() == at::ScalarType::Float, "A_log must be CUDA float32");
+    TORCH_CHECK(A_log.dim() == 1 && A_log.is_contiguous() && A_log.size(0) == num_kv_heads, "A_log shape mismatch");
+
+    TORCH_CHECK(dt_bias.is_cuda() && dt_bias.scalar_type() == at::ScalarType::Float, "dt_bias must be CUDA float32");
+    TORCH_CHECK(dt_bias.dim() == 2 && dt_bias.is_contiguous(), "dt_bias must be contiguous 2D");
+    TORCH_CHECK(dt_bias.size(0) == num_kv_heads && dt_bias.size(1) == d_k, "dt_bias shape mismatch");
+
+    TORCH_CHECK(cu_seq_lens_scan.is_cuda() && cu_seq_lens_scan.dim() == 1 && cu_seq_lens_scan.size(0) >= 1,
+                "cu_seq_lens_scan must be a 1D CUDA tensor with size >= 1");
+    TORCH_CHECK(cu_seq_lens_scan.scalar_type() == at::ScalarType::Int ||
+                cu_seq_lens_scan.scalar_type() == at::ScalarType::Long,
+                "cu_seq_lens_scan must be int32 or int64");
+
+    int64_t total_L = x_bwf.size(0);
+    int64_t N_scan  = total_L;
+    if (has_perm) {
+        TORCH_CHECK(perm_scan.is_cuda() && perm_scan.scalar_type() == at::ScalarType::Int,
+                    "perm_scan must be CUDA int32");
+        TORCH_CHECK(perm_scan.dim() == 1 && perm_scan.is_contiguous(), "perm_scan must be contiguous 1D");
+        N_scan = perm_scan.size(0);
+        TORCH_CHECK(N_scan == 0 || total_L > 0, "perm_scan must be empty when x_bwf is empty");
+    }
+
+    TORCH_CHECK(k_h.is_cuda() && k_h.scalar_type() == at::ScalarType::Half, "k_h must be CUDA float16");
+    TORCH_CHECK(k_h.dim() == 3 && k_h.is_contiguous() &&
+                k_h.size(0) == num_kv_heads && k_h.size(1) == N_scan && k_h.size(2) == d_k,
+                "k_h shape mismatch");
+
+    at::Tensor cu_scan_i32 = (cu_seq_lens_scan.scalar_type() == at::ScalarType::Int && cu_seq_lens_scan.is_contiguous())
+        ? cu_seq_lens_scan
+        : cu_seq_lens_scan.to(at::kInt).contiguous();
+    VisionVarlenChunkMeta meta = compute_vision_varlen_chunk_metadata(cu_scan_i32, chunk_size);
+
+    auto h_opts = x_bwf.options();
+    auto f_opts = x_bwf.options().dtype(at::kFloat);
+
+    at::Tensor b_eff_h  = torch::empty({num_kv_heads, N_scan, d_k}, h_opts);
+    at::Tensor w_h      = torch::empty({num_kv_heads, N_scan, d_v}, h_opts);
+    at::Tensor G_log2_h = torch::empty({num_kv_heads, N_scan, d_k}, f_opts);
+
+    if (total_L == 0 || N_scan == 0 || meta.num_chunks == 0) {
+        return std::make_tuple(b_eff_h, w_h, G_log2_h);
+    }
+
+    ProjOffsets po_bwf{};
+    po_bwf.D_k            = D_k;
+    po_bwf.D_v            = D_v;
+    po_bwf.offset_b       = 0;
+    po_bwf.offset_w       = D_k;
+    po_bwf.offset_f       = D_k + D_v;
+    po_bwf.offset_ogate   = D_bwf;
+    po_bwf.total_proj_dim = D_bwf;
+
+    at::Tensor x_bwf_a   = ensure_aligned16(x_bwf);
+    at::Tensor k_h_a     = ensure_aligned16(k_h);
+    at::Tensor A_log_a   = ensure_aligned16(A_log);
+    at::Tensor dt_bias_a = ensure_aligned16(dt_bias);
+    at::Tensor perm_a    = has_perm ? perm_scan : at::Tensor();
+
+    {
+        cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+        const auto* xbwf_ptr    = reinterpret_cast<const cutlass::half_t*>(x_bwf_a.data_ptr<at::Half>());
+        const auto* k_h_ptr     = reinterpret_cast<const cutlass::half_t*>(k_h_a.data_ptr<at::Half>());
+        const float* A_log_ptr  = A_log_a.data_ptr<float>();
+        const float* dt_ptr     = dt_bias_a.data_ptr<float>();
+        const int32_t* perm_ptr = has_perm ? perm_a.data_ptr<int32_t>() : nullptr;
+
+        auto* b_eff_h_ptr = reinterpret_cast<cutlass::half_t*>(b_eff_h.data_ptr<at::Half>());
+        auto* w_h_ptr     = reinterpret_cast<cutlass::half_t*>(w_h.data_ptr<at::Half>());
+        float* G_log2_ptr = G_log2_h.data_ptr<float>();
+
+        const int32_t* c_off  = meta.chunk_offsets.data_ptr<int32_t>();
+        const int32_t* c_vlen = meta.chunk_valid_lens.data_ptr<int32_t>();
+
+        int k2_flags = (has_perm ? 4 : 0) | (allow_neg_eigval ? 2 : 0) | (beta_guard ? 1 : 0);
+        switch (k2_flags) {
+            case 0: launch_vision_gates_decay_perm_fwd<false, false, false>(xbwf_ptr, k_h_ptr, A_log_ptr, dt_ptr, perm_ptr, c_off, c_vlen, b_eff_h_ptr, w_h_ptr, G_log2_ptr, po_bwf, num_kv_heads, N_scan, meta.num_chunks, stream); break;
+            case 1: launch_vision_gates_decay_perm_fwd<false, false, true>(xbwf_ptr, k_h_ptr, A_log_ptr, dt_ptr, perm_ptr, c_off, c_vlen, b_eff_h_ptr, w_h_ptr, G_log2_ptr, po_bwf, num_kv_heads, N_scan, meta.num_chunks, stream); break;
+            case 2: launch_vision_gates_decay_perm_fwd<false, true, false>(xbwf_ptr, k_h_ptr, A_log_ptr, dt_ptr, perm_ptr, c_off, c_vlen, b_eff_h_ptr, w_h_ptr, G_log2_ptr, po_bwf, num_kv_heads, N_scan, meta.num_chunks, stream); break;
+            case 3: launch_vision_gates_decay_perm_fwd<false, true, true>(xbwf_ptr, k_h_ptr, A_log_ptr, dt_ptr, perm_ptr, c_off, c_vlen, b_eff_h_ptr, w_h_ptr, G_log2_ptr, po_bwf, num_kv_heads, N_scan, meta.num_chunks, stream); break;
+            case 4: launch_vision_gates_decay_perm_fwd<true, false, false>(xbwf_ptr, k_h_ptr, A_log_ptr, dt_ptr, perm_ptr, c_off, c_vlen, b_eff_h_ptr, w_h_ptr, G_log2_ptr, po_bwf, num_kv_heads, N_scan, meta.num_chunks, stream); break;
+            case 5: launch_vision_gates_decay_perm_fwd<true, false, true>(xbwf_ptr, k_h_ptr, A_log_ptr, dt_ptr, perm_ptr, c_off, c_vlen, b_eff_h_ptr, w_h_ptr, G_log2_ptr, po_bwf, num_kv_heads, N_scan, meta.num_chunks, stream); break;
+            case 6: launch_vision_gates_decay_perm_fwd<true, true, false>(xbwf_ptr, k_h_ptr, A_log_ptr, dt_ptr, perm_ptr, c_off, c_vlen, b_eff_h_ptr, w_h_ptr, G_log2_ptr, po_bwf, num_kv_heads, N_scan, meta.num_chunks, stream); break;
+            case 7: launch_vision_gates_decay_perm_fwd<true, true, true>(xbwf_ptr, k_h_ptr, A_log_ptr, dt_ptr, perm_ptr, c_off, c_vlen, b_eff_h_ptr, w_h_ptr, G_log2_ptr, po_bwf, num_kv_heads, N_scan, meta.num_chunks, stream); break;
+        }
+    }
+
+    return std::make_tuple(b_eff_h, w_h, G_log2_h);
+}
