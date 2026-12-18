@@ -179,7 +179,7 @@ python tests/bench_vision.py --save-plot assets/vision_benchmark.png --save-md b
 
 - **GPU:** NVIDIA Turing (`SM75`, such as Tesla T4) or compatible CUDA GPU
 - **Software:** Python `>= 3.13`, CUDA Toolkit `>= 11.8`, PyTorch `>= 2.0`, `setuptools >= 61.0`, `wheel`, `ninja`
-- **Pinned core dependency:** `deltanet_v2 == 2.0.0` from [Varlen-Gated-DeltaNet](https://github.com/CBG6682/Varlen-Gated-DeltaNet/tree/721c6461c3dc975d7d31d4010018465112274b83) (commit `721c646`, enforced at import time)
+- **Pinned core dependency:** `deltanet_v2 == 2.0.0` from [Varlen-Gated-DeltaNet](https://github.com/CBG6682/Varlen-Gated-DeltaNet/tree/b5ca35c871d6ea21724c4063e2aa73f9c10e23e8) (commit `b5ca35c`, enforced at import time)
 
 ### Option 1: reuse pre-built wheels (`wheels/`)
 
