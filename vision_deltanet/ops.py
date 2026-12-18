@@ -16,11 +16,11 @@ _VISION_LOADED = False
 _VISION_ERROR = None
 
 REQUIRED_DELTANET_V2_VERSION = "2.0.0"
-REQUIRED_DELTANET_V2_COMMIT = "168fffe69220ce52b04264236791803ae7265041"
+REQUIRED_DELTANET_V2_COMMIT = "721c6461c3dc975d7d31d4010018465112274b83"
 _REQUIRED_CORE_OPS = (
     "deltablock_fwd",
-    "chunk_wy_fwd",
-    "chunk_wy_bwd",
+    "chunk_ut_fwd",
+    "chunk_ut_bwd",
     "chunk_scan_fwd",
     "chunk_scan_bwd",
 )
@@ -614,7 +614,7 @@ def _scatter_head_group_qkv_grads(
     del dcw_t_f32
 
 
-def _run_core_scan_wy_bwd(
+def _run_core_scan_ut_bwd(
     dO_t: torch.Tensor,
     q_t: torch.Tensor,
     k_t: torch.Tensor,
@@ -632,12 +632,12 @@ def _run_core_scan_wy_bwd(
     d_v: int,
     chunk_size: int,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Run output-combine core + chunk_scan + chunk_wy backward on a contiguous slice."""
+    """Run output-combine core + chunk_scan + chunk_ut backward on a contiguous slice."""
     dq_t, dk_ext_t, dG_ext_t, dR_t, dS_t = custom_ops.vision_output_combine_core_bwd(
         dO_t, q_t, k_t, G_t, S_t, R_t, cu_t,
         num_q_t, num_kv_t, d_k, d_v, chunk_size,
     )
-    Y_t, U_tmp, A_t = core_ops.chunk_wy_fwd(
+    Y_t, U_tmp, A_t = core_ops.chunk_ut_fwd(
         k_t, v_t, b_t, w_t, G_t, cu_t, chunk_size, True
     )
     del U_tmp
@@ -645,7 +645,7 @@ def _run_core_scan_wy_bwd(
         dS_t, dR_t, Y_t, k_t, G_t, cu_t, grad_fs_t, False, chunk_size
     )
     del Y_t, dS_t, dR_t
-    dk_t, dv_t, db_t, dw_t, dG_t = core_ops.chunk_wy_bwd(
+    dk_t, dv_t, db_t, dw_t, dG_t = core_ops.chunk_ut_bwd(
         dR_tot_t, R_t, S_t, dS_next_t, A_t,
         k_t, v_t, b_t, w_t, G_t, dk_ext_t, dG_ext_t, cu_t, chunk_size,
     )
@@ -714,7 +714,7 @@ def _forward_vision_sliced_impl(
     )
     del x_bwf
 
-    Y, U, _ = core_ops.chunk_wy_fwd(
+    Y, U, _ = core_ops.chunk_ut_fwd(
         k_h, v_h, b_eff_h, w_h, G_log2_h, cu_seq_lens_scan, chunk_size, False
     )
     del v_h, b_eff_h, w_h
@@ -918,7 +918,7 @@ def _forward_vision_nograd(
             )
             del x_bwf_t
 
-            Y_t, U_t, _ = core_ops.chunk_wy_fwd(
+            Y_t, U_t, _ = core_ops.chunk_ut_fwd(
                 k_t, v_t, b_t, w_t, G_t, cu_b, chunk_size, False
             )
             del v_t, b_t, w_t
@@ -1172,7 +1172,7 @@ def _backward_fused_sliced(
                     if grad_fs_c is not None
                     else None
                 )
-                dq_t, dk_t, dv_t, db_t, dw_t, dG_t = _run_core_scan_wy_bwd(
+                dq_t, dk_t, dv_t, db_t, dw_t, dG_t = _run_core_scan_ut_bwd(
                     dO_b[hq0:hq1].contiguous(), q_t, k_t, v_t, b_t, w_t, G_t,
                     S_b[h0:h1].contiguous(), R_b[h0:h1].contiguous(),
                     cu_b, grad_fs_t, num_q_t, num_kv_t, d_k, d_v, chunk_size,
@@ -1240,7 +1240,7 @@ def _backward_fused_sliced(
         )
         del q_h, dO_raw
 
-        Y, U_tmp, A_list = core_ops.chunk_wy_fwd(
+        Y, U_tmp, A_list = core_ops.chunk_ut_fwd(
             k_h, v_h, b_eff_h, w_h, G_log2_h, cu_seq_lens_scan, chunk_size, True
         )
         del U_tmp
@@ -1250,7 +1250,7 @@ def _backward_fused_sliced(
         )
         del Y, dS_out, dR_out
 
-        dk_h, dv_h, db_h, dw_h, dG_h = core_ops.chunk_wy_bwd(
+        dk_h, dv_h, db_h, dw_h, dG_h = core_ops.chunk_ut_bwd(
             dR_total, R_list, S_list, dS_next_list, A_list,
             k_h, v_h, b_eff_h, w_h, G_log2_h, dk_ext, dG_ext, cu_seq_lens_scan, chunk_size,
         )

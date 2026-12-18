@@ -8,7 +8,7 @@ THIS_DIR = os.path.dirname(os.path.abspath(__file__))
 
 # Pinned Varlen-Gated-DeltaNet (deltanet_v2) core dependency version & commit
 DELTANET_V2_VERSION = "2.0.0"
-DELTANET_V2_COMMIT = "168fffe69220ce52b04264236791803ae7265041"
+DELTANET_V2_COMMIT = "721c6461c3dc975d7d31d4010018465112274b83"
 
 # Limit maximum parallel compilation jobs to avoid host RAM exhaustion
 # on resource-constrained environments (e.g. Google Colab).
